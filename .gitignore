@@ -1,0 +1,9 @@
+build/
+taglens_data.json
+taglens_data.json.tmp
+start_err.txt
+migrate_log.txt
+publish_log.txt
+cred.tmp
+*.o
+*.obj

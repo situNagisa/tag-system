@@ -49,8 +49,14 @@ build/taglens_server.exe --port 8787 --db taglens_data.json --web web
 不带参数直接双击 exe 也能跑：web 目录会自动在 exe 旁边探测，数据文件落在当前目录。
 
 **本机有 DLPPlus/SDC 加密管控**（C 盘透明加密卷，`TbCardinal` 文件过滤驱动；E 盘未加密但对
-Claude Code 进程树拒写）。如果你双击 exe 被管控软件拦（窗口闪退且 `start_err.txt` 是空的），
-用 `deploy_to_E.cmd`（你自己双击运行）把运行时拷到未加密的 `E:\taglens` 再跑。
+Claude Code 进程树拒写）。因此项目采用两级布局：
+
+- **开发副本（source of truth）**：`C:\Users\JDHC\projects\taglens` —— Claude Code 只能在这里改代码、编译、跑测试。
+- **运行副本**：`E:\project\taglens` —— 未加密盘。**双击 `migrate_to_E.cmd`** 即可把整个工程
+  同步过去并从那里启动（先 kill 旧实例再拷，可反复运行做增量同步）。
+
+注意：由 Claude Code 后台启动的服务器实例会随其会话结束而退出；日常使用请自己双击
+`start_taglens.cmd`（E 盘副本里的也一样），这样服务器归你的进程管，不会无故消失。
 
 ## Web UI 能做什么
 
