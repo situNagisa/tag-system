@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>taglens — 标签系统</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="bootWarn">
+  如果这个页面没有样式、按钮没反应：说明打开方式不对。请先启动服务器，
+  然后用浏览器访问 <b>http://127.0.0.1:8787</b>（直接双击 html 文件是不行的）。
+</div>
+
+<header>
+  <div class="brand">tag<span>lens</span></div>
+  <div class="sys-bar">
+    <label for="sysSelect">标签系统</label>
+    <select id="sysSelect" title="每套系统是一个独立的标签空间，互不影响"></select>
+    <button id="btnNewSys" type="button">新建</button>
+    <button id="btnManageSys" type="button" title="归档 / 恢复 / fork / 删除整套系统">管理…</button>
+  </div>
+  <div class="spacer"></div>
+  <button id="btnHelp" type="button" class="mini">这是什么？</button>
+</header>
+
+<main>
+  <aside id="side">
+    <section class="card">
+      <h3>添加节点</h3>
+      <form id="addForm">
+        <input id="addLabel" placeholder="名称，如 报告.docx 或 状态:草稿" autocomplete="off" required>
+        <input id="addRef" placeholder="关联文件路径（可选）" autocomplete="off">
+        <button>添加</button>
+      </form>
+      <div class="hint">文件条目和标签都是「节点」，加进来之后互相连线即可。</div>
+    </section>
+
+    <section class="card">
+      <h3>筛选</h3>
+      <form id="queryForm">
+        <input id="queryInput" placeholder="输入标签名筛选，支持 * 通配" autocomplete="off">
+      </form>
+      <div class="hint">空格=同时满足 · OR=或 · -排除 · "带 空格" · name:按名字 · has:ref=有文件路径</div>
+      <div class="row">
+        <label class="chk" title="每条关系都记录来源；勾上后 AI 推断的标签不参与筛选">
+          <input type="checkbox" id="chkAsserted"> 隐藏 AI 推断的标签
+        </label>
+        <button id="btnSaveCol" class="mini" type="button">存为集合</button>
+      </div>
+      <div id="queryInfo" class="hint"></div>
+    </section>
+
+    <section class="card grow">
+      <h3>节点 <span id="nodeCount" class="hint"></span><span id="colBanner"></span></h3>
+      <div id="nodeList" class="list"></div>
+    </section>
+
+    <section class="card" id="detailCard" hidden>
+      <h3>选中的节点</h3>
+      <div id="detail"></div>
+    </section>
+
+    <section class="card">
+      <h3>集合 <span class="hint">保存的筛选 + 手工修正</span></h3>
+      <div id="colList" class="list"></div>
+    </section>
+  </aside>
+
+  <section id="graphWrap">
+    <div id="graphBar">
+      <label class="chk" title="文件节点 = 没有被任何节点当作标签的节点">
+        <input type="checkbox" id="chkShowItems" checked> 显示文件节点
+      </label>
+      <button id="btnLinkMode" class="mini" type="button">连线模式</button>
+      <select id="linkKind" title="要创建的关系类型">
+        <option value="is">is · 打标签（可传递）</option>
+        <option value="as">as · 同义别名</option>
+      </select>
+      <select id="linkSource" title="这条关系是谁标的；AI 推断的关系可以随时被过滤掉">
+        <option value="human">human · 人工</option>
+        <option value="rule:auto">rule:auto · 规则</option>
+        <option value="model:demo@1">model:demo@1 · AI 推断</option>
+      </select>
+      <button id="btnFit" class="mini" type="button">适应窗口</button>
+      <span class="hint">实线 = is 标签 · 虚线 = as 别名 · 悬停节点可看标签逐级传递</span>
+    </div>
+    <div id="linkBanner" hidden>
+      连线模式：<b>先点要被打标签的节点，再点作为标签的节点</b>。连完自动继续；再点一次「连线模式」退出。
+    </div>
+    <svg id="dag"></svg>
+    <div id="emptyHint" hidden>
+      <p>这套系统还没有任何节点。</p>
+      <p><button id="btnSeed" type="button">创建一套演示数据（放在独立系统里，可整套删除）</button></p>
+      <p class="hint">或者直接用左侧「添加节点」从零开始。</p>
+    </div>
+  </section>
+</main>
+
+<!-- 通用输入 / 确认对话框 -->
+<div id="dlg" class="overlay top" hidden>
+  <div class="mbox">
+    <h3 id="dlgTitle"></h3>
+    <p id="dlgHint" class="hint"></p>
+    <input id="dlgInput" autocomplete="off" hidden>
+    <div class="row right">
+      <button id="dlgCancel" class="mini" type="button">取消</button>
+      <button id="dlgOk" type="button">确定</button>
+    </div>
+  </div>
+</div>
+
+<!-- 复制到其他系统 -->
+<div id="pm" class="overlay" hidden>
+  <div class="mbox">
+    <h3>复制到其他系统</h3>
+    <p id="pmWhat" class="hint"></p>
+    <select id="pmTarget"></select>
+    <label class="chk"><input type="checkbox" id="pmClosure" checked> 连同它的标签一起复制（推荐）</label>
+    <label class="chk"><input type="checkbox" id="pmInferred"> 也复制 AI 推断的关系（默认不带）</label>
+    <p class="hint">复制是单向的：原系统不受影响；目标里同名节点会直接复用，不会重复。</p>
+    <div class="row right">
+      <button id="pmCancel" class="mini" type="button">取消</button>
+      <button id="pmOk" type="button">复制</button>
+    </div>
+  </div>
+</div>
+
+<!-- 系统管理 -->
+<div id="mgr" class="overlay" hidden>
+  <div class="mbox wide">
+    <h3>管理标签系统</h3>
+    <p class="hint">归档 = 收起来但保留数据；删除 = 整套抹掉（节点、关系、集合一起删，不可恢复）。</p>
+    <div id="mgrList"></div>
+    <div class="row right"><button id="mgrClose" class="mini" type="button">关闭</button></div>
+  </div>
+</div>
+
+<!-- 帮助 -->
+<div id="help" class="overlay" hidden>
+  <div class="mbox wide">
+    <h3>这是什么</h3>
+    <div class="help-body">
+      <p><b>节点</b>：文件条目和标签是同一种东西。一个节点被别的节点指过，它就自动成为标签。</p>
+      <p><b>is 关系（打标签）</b>：A —is→ B 表示「A 有标签 B」。标签也能再打标签；查上级标签时，挂在下级标签上的东西会被一并找到（传递）。任何会成环的连线都会被拒绝。</p>
+      <p><b>as 关系（别名）</b>：两个名字是同一个意思时用它合并，之后搜哪个拼写都能命中。</p>
+      <p><b>标签系统</b>：一整套独立的标签空间，随开随扔——为一个任务新建一套，做完就归档；要延续就 fork，或把个别节点「复制到其他系统」。</p>
+      <p><b>来源</b>：每条关系都记录是谁标的（人工 / 规则 / AI 推断）。「隐藏 AI 推断」只看可靠部分；跨系统复制默认不带 AI 推断的关系。</p>
+      <p><b>集合</b>：保存一条筛选，还能手工把个别节点强制加入或排除（手工优先于筛选）。</p>
+      <p><b>筛选语法</b>：<code>角色:*</code> 通配 · <code>a b</code> 同时满足 · <code>a OR b</code> · <code>-a</code> 排除 · <code>"带 空格"</code> · <code>name:x*</code> 按节点自身名字 · <code>has:ref</code> 有文件路径</p>
+    </div>
+    <div class="row right"><button id="helpClose" class="mini" type="button">关闭</button></div>
+  </div>
+</div>
+
+<!-- 连接失败 -->
+<div id="conn" class="overlay" hidden>
+  <div class="mbox">
+    <h3 id="connTitle">连不上后端服务</h3>
+    <p id="connMsg" class="hint"></p>
+    <pre id="connCmd">taglens_server.exe --port 8787
+（完整命令见项目 README.md）</pre>
+    <div class="row right"><button id="btnRetry" type="button">重试</button></div>
+  </div>
+</div>
+
+<datalist id="labelList"></datalist>
+<div id="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>
