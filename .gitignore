@@ -10,3 +10,4 @@ start_err.txt
 *.o
 *.obj
 compile_commands.json
+.clice/

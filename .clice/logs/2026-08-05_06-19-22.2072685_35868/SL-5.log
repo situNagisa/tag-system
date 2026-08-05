@@ -1,3 +1,0 @@
-[2026-08-05 14:19:22.268] [info] [thread 35456] [stateless_worker.cpp:375] Starting stateless worker
-[2026-08-05 14:19:22.284] [info] [thread 35456] [stateless_worker.cpp:419] Stateless worker ready, waiting for requests
-[2026-08-05 14:19:28.324] [info] [thread 12456] [stateless_worker.cpp:278] Index done: file=c:/Users/JDHC/projects/taglens/tests/tests.cpp, 64507 symbols, 3106ms
