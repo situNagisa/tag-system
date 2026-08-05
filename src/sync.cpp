@@ -227,14 +227,17 @@ auto fetch_all(app_config const& cfg) -> fetch_output {
 	};
 
 	if (cfg.lark.enabled) {
+		// --as user pinned: auto-detect silently falls back to bot identity
+		// when the user token is mid-refresh, and these APIs reject bot
 		record("lark-task", [&] {
 			return parse_lark_tasks(run_checked(
-			    "lark-cli task +get-my-tasks --complete=false --page-all --format json",
+			    "lark-cli task +get-my-tasks --complete=false --page-all --as user "
+			    "--format json",
 			    90000));
 		});
 		record("lark-approval", [&] {
-			return parse_lark_approvals(
-			    run_checked("lark-cli approval tasks query --topic 1 --format json", 90000));
+			return parse_lark_approvals(run_checked(
+			    "lark-cli approval tasks query --topic 1 --as user --format json", 90000));
 		});
 	}
 
