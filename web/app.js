@@ -84,6 +84,8 @@ async function refresh() {
   hideConn();
   state.nodeById = {};
   state.nodes.forEach(n => (state.nodeById[n.id] = n));
+  state.sysById = {};
+  state.systems.forEach(s => (state.sysById[s.id] = s));
   state.isTag = {};
   state.childrenOf = {};
   state.edges.forEach(e => {
@@ -231,6 +233,7 @@ function badge(cls, text, title) {
 // ---------------------------------------------------------------- render: all
 
 function renderAll() {
+  renderTasks();
   renderSystems();
   renderList();
   renderDetail();
@@ -238,6 +241,233 @@ function renderAll() {
   renderGraph();
   renderDatalist();
   $('#emptyHint').hidden = state.nodes.length > 0;
+}
+
+// ---------------------------------------------------------------- render: tasks
+
+const SOURCE_NAMES = {
+  'lark-task': '飞书任务',
+  'lark-approval': '飞书审批',
+  gerrit: 'Gerrit',
+  jenkins: 'Jenkins',
+  manual: '手动',
+};
+
+const STATE_NAMES = {
+  open: '进行中', pending: '待办', building: '构建中', merged: '已合入',
+  success: '成功', failure: '失败', unstable: '不稳定', aborted: '已中止',
+  abandoned: '已放弃', done: '已完成',
+};
+
+function fmtTime(sec) {
+  if (!sec) return '';
+  const d = new Date(sec * 1000);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+function renderSyncLine() {
+  const box = $('#syncLine');
+  box.innerHTML = '';
+  const srcs = (state.sync && state.sync.sources) || [];
+  if (state.sync && state.sync.syncing) {
+    box.appendChild(div('', '同步中…'));
+    return;
+  }
+  if (!srcs.length) {
+    box.textContent = '尚未同步。点「同步」拉取，或在「设置」里配置来源。';
+    return;
+  }
+  srcs.forEach(s => {
+    const seg = document.createElement('span');
+    seg.className = s.ok ? 'src-ok' : 'src-err';
+    seg.textContent = `${SOURCE_NAMES[s.source] || s.source} ${s.ok ? '✓' : '✗'}${fmtTime(s.last_sync) ? ' ' + fmtTime(s.last_sync) : ''}  `;
+    if (!s.ok) seg.title = s.error || '同步失败';
+    box.appendChild(seg);
+  });
+}
+
+function taskRow(t) {
+  const row = div('trow' + (t.done ? ' done' : '') + (t.stale ? ' stale' : ''));
+
+  const line1 = div('t1');
+  const chk = document.createElement('input');
+  chk.type = 'checkbox';
+  chk.checked = t.done;
+  chk.title = t.done ? '标记为未完成' : '标记为已完成（本地标记，不影响来源）';
+  chk.addEventListener('change', async () => {
+    await call('task.done', { id: t.id, done: chk.checked });
+    await refresh();
+  });
+  line1.appendChild(chk);
+
+  const ttl = div('ttl' + (t.url ? ' link' : ''), t.title);
+  ttl.title = t.title + (t.url ? '\n' + t.url + '\n（点击打开）' : '');
+  if (t.url) ttl.addEventListener('click', () => window.open(t.url, '_blank'));
+  line1.appendChild(ttl);
+
+  if (t.state)
+    line1.appendChild(badge('st-' + t.state, STATE_NAMES[t.state] || t.state));
+  if (t.stale) {
+    const b = badge('', '失联');
+    b.title = '最近一次同步中，来源已不再返回它（可能已完结）';
+    line1.appendChild(b);
+  }
+  row.appendChild(line1);
+
+  if (t.detail) row.appendChild(div('tdetail', t.detail));
+
+  const acts = div('tacts');
+  (t.systems || []).forEach(sid => {
+    const sys = state.sysById[sid];
+    if (!sys) return;
+    const c = document.createElement('span');
+    c.className = 'chip';
+    c.textContent = '◈ ' + sys.name;
+    c.title = '打开这套标签系统';
+    c.addEventListener('click', async () => {
+      if (!sys.active) {
+        await call('system.activate', { id: sid });
+        resetView();
+      }
+      await refresh();
+    });
+    acts.appendChild(c);
+  });
+  acts.appendChild(btn('mini', '+ 视图', async () => {
+    const name = await askText('为这个任务开一套标签系统', {
+      value: t.title,
+      hint: '会自动放入一个种子节点（任务本身），建完切换过去。',
+    });
+    if (name == null || !name.trim()) return;
+    await call('task.newsystem', { id: t.id, name: name.trim() });
+    resetView();
+    await refresh();
+    toast('已创建标签系统，种子节点已就位');
+  }, '为它新建一套标签系统来组织相关文件 / 文档 / 链接'));
+  acts.appendChild(btn('mini', '关联已有', () => openLinkSystem(t),
+    '把它关联到已有的标签系统'));
+  acts.appendChild(btn('mini', t.hidden ? '取消隐藏' : '隐藏', async () => {
+    await call('task.hide', { id: t.id, hidden: !t.hidden });
+    await refresh();
+  }));
+  if (t.source === 'manual' || t.stale) {
+    acts.appendChild(btn('mini danger', '删除', async () => {
+      const yes = await askYes(`删除任务「${t.title}」？`,
+        t.source === 'manual' ? '手动任务删除后无法恢复。' : '如果来源里它还在，下次同步会重新出现。');
+      if (!yes) return;
+      await call('task.delete', { id: t.id });
+      await refresh();
+    }));
+  }
+  row.appendChild(acts);
+  return row;
+}
+
+async function openLinkSystem(t) {
+  const options = state.systems.filter(s => !s.archived && !(t.systems || []).includes(s.id));
+  if (!options.length) {
+    toast('没有可关联的其他系统', true);
+    return;
+  }
+  // reuse the promote target dialog shell? simpler: quick text choose via dialog list
+  const names = options.map((s, i) => `${i + 1}. ${s.name}`).join('\n');
+  const pick = await askText('输入要关联的系统编号', { hint: names, placeholder: '如 1' });
+  if (pick == null) return;
+  const idx = parseInt(pick, 10) - 1;
+  if (!(idx >= 0 && idx < options.length)) {
+    toast('编号无效', true);
+    return;
+  }
+  await call('task.linksystem', { id: t.id, system: options[idx].id });
+  await refresh();
+}
+
+function renderTasks() {
+  renderSyncLine();
+  const box = $('#taskList');
+  box.innerHTML = '';
+  const showDone = $('#chkShowDone').checked;
+  const showHidden = $('#chkShowHidden').checked;
+  const tasks = (state.tasks || []).filter(t =>
+    (showDone || !t.done) && (showHidden || !t.hidden));
+  if (!tasks.length) {
+    box.appendChild(div('hint', '没有任务。同步一下，或在上面快速添加。'));
+    return;
+  }
+  const order = ['lark-approval', 'lark-task', 'gerrit', 'jenkins', 'manual'];
+  const groups = {};
+  tasks.forEach(t => (groups[t.source] = groups[t.source] || []).push(t));
+  const keys = Object.keys(groups).sort(
+    (a, b) => (order.indexOf(a) + 99) % 99 - (order.indexOf(b) + 99) % 99);
+  keys.forEach(src => {
+    const g = groups[src];
+    box.appendChild(div('tgroup', `${SOURCE_NAMES[src] || src} (${g.length})`));
+    g.sort((a, b) => (b.updated || 0) - (a.updated || 0));
+    g.forEach(t => box.appendChild(taskRow(t)));
+  });
+}
+
+// ---------------------------------------------------------------- settings
+
+function openCfg() {
+  const c = state.config || {};
+  $('#cfgMinutes').value = c.sync_minutes || 5;
+  $('#cfgLark').checked = !!(c.lark && c.lark.enabled);
+  const g = c.gerrit || {};
+  $('#cfgGBase').value = g.base || '';
+  $('#cfgGUser').value = g.user || '';
+  $('#cfgGPass').value = g.http_password || '';
+  $('#cfgGQueries').value = (g.queries || []).join('\n');
+  const j = c.jenkins || {};
+  $('#cfgJBase').value = j.base || '';
+  $('#cfgJUser').value = j.user || '';
+  $('#cfgJToken').value = j.token || '';
+  $('#cfgJJobs').value = (j.jobs || []).join('\n');
+  $('#cfg').hidden = false;
+}
+
+async function saveCfg() {
+  const lines = v => v.split('\n').map(s => s.trim()).filter(Boolean);
+  const config = {
+    sync_minutes: Math.max(1, parseInt($('#cfgMinutes').value, 10) || 5),
+    lark: { enabled: $('#cfgLark').checked },
+    gerrit: {
+      base: $('#cfgGBase').value.trim(),
+      user: $('#cfgGUser').value.trim(),
+      http_password: $('#cfgGPass').value.trim(),
+      queries: lines($('#cfgGQueries').value),
+    },
+    jenkins: {
+      base: $('#cfgJBase').value.trim(),
+      user: $('#cfgJUser').value.trim(),
+      token: $('#cfgJToken').value.trim(),
+      jobs: lines($('#cfgJJobs').value),
+    },
+  };
+  await call('config.set', { config });
+  $('#cfg').hidden = true;
+  toast('已保存。点「同步」立即生效，或等下一轮自动同步。');
+  await refresh();
+}
+
+async function syncNow() {
+  const b = $('#btnSync');
+  b.disabled = true;
+  b.textContent = '同步中…';
+  try {
+    const r = await call('tasks.sync');
+    const bad = (r.sources || []).filter(s => !s.ok);
+    if (bad.length) toast(`部分来源同步失败：${bad.map(s => SOURCE_NAMES[s.source] || s.source).join('、')}（详见状态行）`, true);
+    else toast('同步完成');
+  } catch (e) {
+    // toast shown by call()
+  } finally {
+    b.disabled = false;
+    b.textContent = '同步';
+    await refresh();
+  }
 }
 
 function renderDatalist() {
@@ -1055,10 +1285,56 @@ function wire() {
 
   $('#btnRetry').addEventListener('click', () => refresh());
 
+  // taskbar
+  $('#taskAdd').addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const title = $('#taskTitle').value.trim();
+    if (!title) return;
+    await call('task.add', { title, url: $('#taskUrl').value.trim() });
+    $('#taskTitle').value = '';
+    $('#taskUrl').value = '';
+    await refresh();
+  });
+  $('#btnSync').addEventListener('click', syncNow);
+  $('#btnCfg').addEventListener('click', openCfg);
+  $('#cfgCancel').addEventListener('click', () => ($('#cfg').hidden = true));
+  $('#cfgSave').addEventListener('click', saveCfg);
+  $('#cfg').addEventListener('click', ev => {
+    if (ev.target.id === 'cfg') $('#cfg').hidden = true;
+  });
+  $('#chkShowDone').addEventListener('change', () => {
+    localStorage.setItem('tl.showDone', $('#chkShowDone').checked ? '1' : '');
+    renderTasks();
+  });
+  $('#chkShowHidden').addEventListener('change', () => {
+    localStorage.setItem('tl.showHidden', $('#chkShowHidden').checked ? '1' : '');
+    renderTasks();
+  });
+  const setTb = collapsed => {
+    document.body.classList.toggle('tb-collapsed', collapsed);
+    $('#btnTbExpand').hidden = !collapsed;
+    localStorage.setItem('tl.tbCollapsed', collapsed ? '1' : '');
+  };
+  $('#btnTbCollapse').addEventListener('click', () => setTb(true));
+  $('#btnTbExpand').addEventListener('click', () => setTb(false));
+  if (localStorage.getItem('tl.tbCollapsed') === '1') setTb(true);
+  $('#chkShowDone').checked = localStorage.getItem('tl.showDone') === '1';
+  $('#chkShowHidden').checked = localStorage.getItem('tl.showHidden') === '1';
+
+  // background auto-sync lands invisibly; pick it up when the page is idle
+  setInterval(() => {
+    const ae = document.activeElement;
+    const typing = ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT');
+    const dialogOpen = !$('#dlg').hidden || !$('#pm').hidden || !$('#mgr').hidden ||
+      !$('#help').hidden || !$('#cfg').hidden;
+    if (!typing && !dialogOpen) refresh();
+  }, 60000);
+
   window.addEventListener('keydown', ev => {
     if (ev.key !== 'Escape') return;
     if (!$('#dlg').hidden) closeDlg(dlgState && dlgState.withInput ? null : false);
     else if (!$('#pm').hidden) $('#pm').hidden = true;
+    else if (!$('#cfg').hidden) $('#cfg').hidden = true;
     else if (!$('#mgr').hidden) $('#mgr').hidden = true;
     else if (!$('#help').hidden) $('#help').hidden = true;
   });

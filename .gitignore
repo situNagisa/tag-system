@@ -1,9 +1,12 @@
 build/
+build-cmake/
 taglens_data.json
 taglens_data.json.tmp
+taglens_tasks.json
+taglens_tasks.json.tmp
+taglens_config.json
+taglens_config.json.tmp
 start_err.txt
-migrate_log.txt
-publish_log.txt
-cred.tmp
 *.o
 *.obj
+compile_commands.json

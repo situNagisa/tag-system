@@ -2,7 +2,7 @@
 <html lang="zh">
 <head>
 <meta charset="utf-8">
-<title>taglens — 标签系统</title>
+<title>taglens — 任务与标签</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="style.css">
@@ -15,6 +15,7 @@
 
 <header>
   <div class="brand">tag<span>lens</span></div>
+  <button id="btnTbExpand" class="mini" hidden title="展开任务栏">任务 »</button>
   <div class="sys-bar">
     <label for="sysSelect">标签系统</label>
     <select id="sysSelect" title="每套系统是一个独立的标签空间，互不影响"></select>
@@ -26,6 +27,29 @@
 </header>
 
 <main>
+  <aside id="taskbar">
+    <div class="tb-head">
+      <h3>任务</h3>
+      <span class="spacer"></span>
+      <button id="btnSync" class="mini" type="button" title="立即从飞书 / Gerrit / Jenkins 拉取">同步</button>
+      <button id="btnCfg" class="mini" type="button" title="配置任务来源">设置</button>
+      <button id="btnTbCollapse" class="mini" type="button" title="收起任务栏">«</button>
+    </div>
+    <div id="syncLine" class="hint"></div>
+    <form id="taskAdd">
+      <input id="taskTitle" placeholder="快速添加：随手记 / 贴个链接…" autocomplete="off">
+      <input id="taskUrl" placeholder="链接（可选）" autocomplete="off">
+      <div class="row right" style="margin-top:0">
+        <button class="mini">添加</button>
+      </div>
+    </form>
+    <div class="row" style="margin-top:2px">
+      <label class="chk"><input type="checkbox" id="chkShowDone"> 已完成</label>
+      <label class="chk"><input type="checkbox" id="chkShowHidden"> 已隐藏</label>
+    </div>
+    <div id="taskList"></div>
+  </aside>
+
   <aside id="side">
     <section class="card">
       <h3>添加节点</h3>
@@ -151,6 +175,38 @@
       <p><b>筛选语法</b>：<code>角色:*</code> 通配 · <code>a b</code> 同时满足 · <code>a OR b</code> · <code>-a</code> 排除 · <code>"带 空格"</code> · <code>name:x*</code> 按节点自身名字 · <code>has:ref</code> 有文件路径</p>
     </div>
     <div class="row right"><button id="helpClose" class="mini" type="button">关闭</button></div>
+  </div>
+</div>
+
+<!-- 同步设置 -->
+<div id="cfg" class="overlay" hidden>
+  <div class="mbox wide">
+    <h3>同步设置</h3>
+    <p class="hint">凭据只存在本机 taglens_config.json（明文，勿同步到别处）；留空 = 不启用该来源。</p>
+    <div class="cfg-grid">
+      <label>同步间隔</label>
+      <input id="cfgMinutes" type="number" min="1" title="分钟">
+      <label>飞书</label>
+      <label class="chk"><input type="checkbox" id="cfgLark"> 拉取我的任务 + 审批待办（走 lark-cli，无需配置凭据）</label>
+    </div>
+    <h4>Gerrit</h4>
+    <div class="cfg-grid">
+      <label>地址</label><input id="cfgGBase" placeholder="https://gerrit.example.com">
+      <label>用户名</label><input id="cfgGUser" autocomplete="off">
+      <label>HTTP 密码</label><input id="cfgGPass" type="password" placeholder="Gerrit 网页 Settings → HTTP Credentials 生成" autocomplete="new-password">
+      <label>查询</label><textarea id="cfgGQueries" rows="2" placeholder="每行一个 Gerrit 查询"></textarea>
+    </div>
+    <h4>Jenkins</h4>
+    <div class="cfg-grid">
+      <label>地址</label><input id="cfgJBase" placeholder="https://jenkins.example.com">
+      <label>用户名</label><input id="cfgJUser" autocomplete="off">
+      <label>API Token</label><input id="cfgJToken" type="password" placeholder="Jenkins 头像 → Security → API Token" autocomplete="new-password">
+      <label>关注的 Job</label><textarea id="cfgJJobs" rows="2" placeholder="每行一个，如 folder/job-name"></textarea>
+    </div>
+    <div class="row right">
+      <button id="cfgCancel" class="mini" type="button">取消</button>
+      <button id="cfgSave" type="button">保存</button>
+    </div>
   </div>
 </div>
 

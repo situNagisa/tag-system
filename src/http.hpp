@@ -5,24 +5,25 @@
 #include <map>
 #include <string>
 
-namespace taglens {
+namespace app {
 
-struct Request {
-    std::string method, path, body;
-    std::map<std::string, std::string> headers;  // keys lowercased
+struct http_request {
+	::std::string method, path, body;
+	::std::map<::std::string, ::std::string> headers;  // keys lowercased
 };
 
-struct Response {
-    int status = 200;
-    std::string contentType = "application/json; charset=utf-8";
-    std::string body;
+struct http_response {
+	int status = 200;
+	::std::string content_type = "application/json; charset=utf-8";
+	::std::string body;
 };
 
-using Handler = std::function<Response(const Request&)>;
+using http_handler = ::std::function<http_response(http_request const&)>;
 
 // Blocks forever serving requests; returns false if the port cannot be bound.
-// onListening (optional) fires exactly once, after the port is successfully
+// on_listening (optional) fires exactly once, after the port is successfully
 // bound — print "server is up" banners there, not before calling serve().
-bool serve(int port, const Handler& h, const std::function<void()>& onListening = {});
+auto serve(int port, http_handler const& h,
+           ::std::function<void()> const& on_listening = {}) -> bool;
 
-}  // namespace taglens
+}  // namespace app

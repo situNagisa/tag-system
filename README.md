@@ -1,105 +1,114 @@
-# taglens — 标签系统
+# taglens — 任务聚合 + 标签系统
 
-平铺所有实体、用自指的标签边组织它们的最小实现：一个 C++17 功能库 + 一个本地 Web UI。
+把散在飞书（任务/审批）、Gerrit、Jenkins、随手记里的待办聚合到一个本地桌面窗口；
+每个任务可以随手开若干套**标签系统**（一次性镜片）组织相关工件——文件、文档、链接、
+子任务——用 DAG 图看蕴含关系，用完整套搁置或丢弃。
 
-核心模型（与设计讨论一一对应）：
+两层结构，边界清晰：
+
+- **`include/taglens/taglens.hpp`** — 纯头文件 C++26 标签库，只含标签逻辑（无 I/O /
+  JSON / HTTP）。这是可复用部分，别的项目 `taglens::taglens` 链上就能用。
+- **`src/`** — 应用层：HTTP server、任务聚合、连接器、反射式 JSON。`web/` 是前端。
+
+## 库的核心模型
 
 | 概念 | 实现 |
 |---|---|
-| item 和 tag 不分表 | `Node` 一张表；「是不是标签」是计算属性（有没有 is 入边），不是 schema 类型 |
-| 标签给标签打标签、不能成环 | `Edge(child, parent, kind)`，`kind=is` 为蕴含（多父 DAG），每次插入在**别名折叠后的图**上做全量环检测，成环即拒绝 |
+| item 和 tag 不分表 | `node` 一张表；「是不是标签」是计算属性（有没有 is 入边），不是 schema 类型 |
+| 标签给标签打标签、不能成环 | `edge(child, parent, kind)`，`kind=is` 为蕴含（多父 DAG），每次插入在**别名折叠后的图**上做全量环检测，成环即拒绝并报出环路径 |
 | 同义词归并 | `kind=as` 别名边（出度 ≤ 1，不成环）；`canonical()` 沿链走到规范形式；查询时两种拼写都能命中（Hydrus sibling 语义） |
-| 蕴含闭包 | `effectiveTags()`：从 `canonical(节点)` 出发在折叠后的 is 图上的可达集 |
-| 多套标签系统并存 | `System`；节点/边/collection 硬隔离在一个 system 里；恰好一个 active |
-| 随时抛弃 / 搁置 / 再来一套 | `setArchived` / `deleteSystem` / `forkSystem`（整套深拷贝） |
-| 查询 + 手工补丁 | `Collection = query + patch(include/exclude)`，补丁优先于查询（USD UsdCollectionAPI 的 includes/excludes 语义） |
-| AI 推导与人工断言分轨 | 每条边带 `source`（human / rule:* / model:*）和 `confidence`；查询可 `assertedOnly` / `minConfidence` 过滤 |
-| 临时层 → 权威层的单向门 | `promote()`：显式把节点（可带蕴含闭包）复制进另一个系统，**默认不带 model:* 边**——推断标签不会被洗成事实 |
+| 蕴含闭包 | `effective_tags()`：从 `canonical(节点)` 出发在折叠后 is 图上的可达集 |
+| 多套系统并存 | `system`；节点/边/collection 硬隔离；恰好一个激活 |
+| 随时抛弃 / 搁置 / 再来一套 | `set_archived` / `delete_system` / `fork_system`（整套深拷贝） |
+| 查询 + 手工补丁 | `collection = query + patch(include/exclude)`，补丁优先（USD UsdCollectionAPI 语义） |
+| AI 推导与人工断言分轨 | 每条边带 `source`（human / rule:* / model:*）和 `confidence`；查询可 `asserted_only` / `min_confidence` 过滤 |
+| 临时层 → 权威层的单向门 | `promote()`：显式复制进另一系统，**默认不带 model:* 边** |
+| 持久化在库外 | `to_snapshot()` / `restore()` 交换纯聚合体，序列化是调用方的事 |
+
+```cpp
+#include <taglens/taglens.hpp>
+using namespace taglens;
+
+store s;
+auto const sys = s.create_system("任务A");
+auto const doc = s.add_node(sys.id, "spec.md", "C:/docs/spec.md");
+auto const tag = s.add_node(sys.id, "状态:草稿");
+s.add_edge(doc.id, tag.id, edge_kind::is);          // 打标签
+s.add_edge(tag.id, s.add_node(sys.id, "状态:*未完成").id, edge_kind::is);  // 标签打标签
+auto const hits = s.query(sys.id, "状态:* -name:*.tmp");
+auto const snap = s.to_snapshot();                   // 想怎么存怎么存
+```
+
+错误分轨：非法输入（不存在的 id、成环请求）抛 `tag_error`；内部不变量用 C++26
+contracts（`post` / `contract_assert`）。
 
 ## 构建
 
-需要任意 C++17 编译器。仓库自带 CMake 工程，也可以直接一行编译：
+工具链：msys2 ucrt64 的 **g++ 16+**（`-std=c++26 -fcontracts -freflection`），本机在
+`%TMP%\msys64\ucrt64\bin`。
+
+```bat
+:: 最简：无 cmake 直接构建 + 跑测试
+build.cmd
+```
 
 ```bash
-# zig（本项目开发时用的工具链）
-zig c++ -std=c++17 -O2 src/core.cpp src/http.cpp src/main.cpp -o build/taglens_server.exe -lws2_32
-zig c++ -std=c++17 -O2 src/core.cpp src/tests.cpp -o build/taglens_tests.exe
-
-# MinGW g++（推荐加 -static：exe 自包含，不依赖编译器目录里的 DLL，
-# 否则在没把 mingw bin 加进 PATH 的环境下会因为加载到不兼容的 libstdc++ 而崩溃）
-g++ -std=c++17 -O2 -static src/core.cpp src/http.cpp src/main.cpp -o build/taglens_server.exe -lws2_32
-
-# MSVC（Developer Command Prompt）
-cl /std:c++17 /EHsc /O2 /utf-8 src\core.cpp src\http.cpp src\main.cpp /Fe:build\taglens_server.exe ws2_32.lib
+# 或者 CMake（≥3.28，ninja）——会顺带导出 compile_commands.json 给 clice
+export PATH="/c/Users/JDHC/AppData/Local/Temp/msys64/ucrt64/bin:$PATH"
+cmake -B build-cmake -G Ninja && cmake --build build-cmake && ctest --test-dir build-cmake
 ```
+
+依赖说明：`<print>` 在 GCC 里要链 `-lstdc++exp`；反射只有应用层 JSON 用到，
+库本身只需要 `-std=c++26 -fcontracts`。
 
 ## 运行
 
-**推荐：双击项目根目录的 `start_taglens.cmd`**。它会先探测 8787 端口——已有实例在跑就直接提示打开浏览器，不会重复启动；启动失败时错误会存进 `start_err.txt` 并停在窗口里让你看到。
+**双击 `start_taglens.cmd`**：起服务（8787，只绑 127.0.0.1）并打开 **Edge 应用窗口**
+（独立窗口、独立任务栏图标）。服务归这个 cmd 窗口管，最小化即可，关掉服务就停。
 
-手动启动（注意 PowerShell 里相对路径要加 `.\`，或直接用绝对路径）：
+数据三个 JSON，都在项目根目录、原子落盘（tmp+rename）：
+`taglens_data.json`（标签库）· `taglens_tasks.json`（任务）· `taglens_config.json`（连接器配置）。
 
-```bash
-build/taglens_server.exe --port 8787 --db taglens_data.json --web web
-```
+## 任务源
 
-然后**用浏览器打开 http://127.0.0.1:8787**（直接双击 index.html 无效，页面会提示）。
-服务器只绑定 127.0.0.1；bind 成功后才打印横幅，端口被占时只会看到明确的报错。
-数据保存在一个 JSON 文件里，每次变更后原子落盘（写 tmp 再 rename）。
-不带参数直接双击 exe 也能跑：web 目录会自动在 exe 旁边探测，数据文件落在当前目录。
+启动后 3 秒自动同步一轮，之后每 N 分钟（设置里改）；UI 里也可点「同步」。
 
-**本机有 DLPPlus/SDC 加密管控**（C 盘透明加密卷，`TbCardinal` 文件过滤驱动；E 盘未加密但对
-Claude Code 进程树拒写）。因此项目采用两级布局：
+| 源 | 怎么接 | 凭据 |
+|---|---|---|
+| 飞书任务 + 审批待办 | 走本机已认证的 `lark-cli`（任务 `+get-my-tasks`；审批 `tasks query --topic 1`） | 无需配置 |
+| Gerrit open changes | `curl` 轮询 `/a/changes/?q=…&o=LABELS`（默认查 owner:self 和 reviewer:self） | Gerrit 网页 Settings → **HTTP Credentials** 生成 HTTP 密码 |
+| Jenkins 构建状态 | `curl` 轮询 `job/<path>/api/json?tree=lastBuild[…]`，一个 job 一条任务 | Jenkins 头像 → Security → **API Token** |
+| 手动 | UI 顶部快速添加（标题 + 可选链接），覆盖会话/文档/机器人/终端一切没有 API 的场景 | — |
 
-- **开发副本（source of truth）**：`C:\Users\JDHC\projects\taglens` —— Claude Code 只能在这里改代码、编译、跑测试。
-- **运行副本**：`E:\project\taglens` —— 未加密盘。**双击 `migrate_to_E.cmd`** 即可把整个工程
-  同步过去并从那里启动（先 kill 旧实例再拷，可反复运行做增量同步）。
+同步纪律：**同步只更新来源拥有的字段**（标题/状态/detail），本地判断（已完成勾选、
+隐藏、关联的标签系统）永不被同步覆盖；来源里消失的任务标「失联」而不是删除。
+凭据明文存本机 `taglens_config.json`——localhost 个人工具，别把这个文件同步出去。
 
-注意：由 Claude Code 后台启动的服务器实例会随其会话结束而退出；日常使用请自己双击
-`start_taglens.cmd`（E 盘副本里的也一样），这样服务器归你的进程管，不会无故消失。
+## 用法主线
 
-## Web UI 能做什么
-
-- 顶栏切换/新建标签系统；「管理…」里 fork / 归档 / 恢复 / 删除整套系统（恰好一个激活）
-- 添加节点（item 或 tag 本质相同）、给节点打标签（不存在的标签自动创建）
-- 打标签时可选来源：人工 / 规则 / AI 推断（model:demo@1，confidence 0.6）
-- 筛选：空格=AND、`OR`、`-排除`、`*` 通配、`"含空格的词"`、`name:` 按自身名字、`has:ref`、`is:tag/item/tagged/untagged`；可勾「隐藏 AI 推断」
-- 集合：把筛选存下来，再手工强制加入/排除个别节点（手工优先）
-- DAG 图：实线 is、虚线 as、命名空间着色、悬停高亮蕴含闭包、连线模式点两个节点直接建边（触发环检测时会看到库拒绝的报错）
-- 「复制到其他系统…」= promote：把选中节点（连同标签闭包）复制进另一套系统
-- 空系统里可一键创建演示数据——放进独立的「演示：短片项目」系统，不污染你自己的系统，在「管理…」里可整套删除
-- 所有确认/输入都用页面内对话框，不用 window.prompt/confirm（嵌入式浏览器里它们会被静默禁用）
-
-## 库的用法（不带 UI）
-
-```cpp
-#include "core.hpp"
-using namespace taglens;
-
-Store s;                                      // 或 Store::load("db.json")
-auto& sys = s.createSystem("任务A");
-auto& doc = s.addNode(sys.id, "spec.md", "E:/docs/spec.md");
-auto& tag = s.addNode(sys.id, "状态:草稿");
-s.addEdge(doc.id, tag.id, Kind::Is);          // 打标签
-s.addEdge(tag.id, s.addNode(sys.id, "状态:*未完成").id, Kind::Is);  // 标签打标签
-auto hits = s.query(sys.id, "状态:* -name:*.tmp");
-s.save("db.json");
-```
-
-API 语义在 `src/core.hpp` 头部注释里写全了。
+任务行上点 **「+ 视图」**→ 为该任务开一套标签系统（自动放入种子节点 = 任务本身，
+ref 指回原链接）→ 把相关文件/文档/链接加进来打标签 → DAG 图上看结构、连线、
+查询过滤 → 任务做完，整套系统归档或删除。同一任务可以开多套视图；跨系统要留下的
+结论用「复制到其他系统」（promote）。
 
 ## HTTP API
 
-- `GET /api/state` — 当前激活系统的全量快照（含每个节点的 canonical 与 effective 闭包）
-- `POST /api/op` — `{"op":"...", ...}`，op 一览：
-  `system.create/fork/archive/delete/activate`,
-  `node.add/rename/delete`, `edge.add/del`, `tag.apply`,
-  `query`, `col.create/setquery/patch/delete/materialize`, `promote`
-- 出错时返回 `{"ok":false,"error":"人话"}`（例如环检测拒绝时会带上成环路径）
+- `GET /api/state` — 全量快照（当前系统的节点/边/集合 + 全部任务 + 同步状态 + 配置）
+- `POST /api/op` — `{"op":"...", ...}`：
+  标签 `system.create/fork/archive/delete/activate` · `node.add/rename/delete` ·
+  `edge.add/del` · `tag.apply` · `query` · `col.*` · `promote`；
+  任务 `task.add/done/hide/delete` · `task.newsystem/linksystem/unlinksystem` ·
+  `tasks.sync` · `config.get/set`
+- 出错返回 `{"ok":false,"error":"人话"}`（环检测拒绝时带成环路径）
 
 ## 设计取舍备注
 
-- **存储是内存 + JSON 快照**，不是 SQLite。个人规模（几千节点）完全够；`Store` 的公开接口就是契约，之后想换 SQLite（讨论里那份 schema 与递归 CTE 可直接照搬）不改任何签名。
-- 环检测采用「插入后全图重查、失败回滚」——O(V+E)，在这个规模下即时；换来的是对「as 边合并导致 is 环」这种交叉情况的绝对正确。
-- `promote` 默认不搬运 model:* 边：推断可以廉价地大量存在于一次性系统里，但进入长期系统必须经过人。
-- 服务器单线程顺序处理请求（本机单人 UI），Store 由 mutex 保护。
+- **存储是内存 + JSON 快照**。个人规模（几千节点）足够；库的 `store` 接口就是契约，
+  之后换 SQLite 不改任何签名。
+- 环检测「插入后全图重查、失败回滚」——O(V+E)，换来对「as 边合并导致 is 环」这类
+  交叉情况的绝对正确。
+- JSON ↔ struct 映射用 **P2996 静态反射**自动生成（`src/json.hpp`），字段名即成员名，
+  没有一行手写字段映射；enum 序列化为枚举子标识符。
+- 连接器**抓取期间不持锁**：先子进程拉完（秒级），再短锁合并。子进程跑在带
+  KILL_ON_JOB_CLOSE 的 Job 里，超时杀整棵进程树，不会留孤儿卡住管道。
+- 服务器单线程顺序处理请求（本机单人 UI）+ 一个后台同步线程，共享一把 mutex。
