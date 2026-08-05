@@ -158,12 +158,21 @@ auto state_json(server_state& st) -> tj::value {
 
 // ---------------------------------------------------------------- sync
 
+auto log_line(::std::string_view const msg) -> void {
+	auto const t = ::std::chrono::system_clock::now();
+	::std::println(stderr, "[{:%H:%M:%S}] {}",
+	               ::std::chrono::floor<::std::chrono::seconds>(t), msg);
+	::std::fflush(stderr);
+}
+
 auto do_sync(server_state& st) -> tj::value {
 	auto res = tj::value::obj();
 	if (st.syncing.exchange(true)) {
 		res.set("ok", false).set("error", "同步已在进行中");
 		return res;
 	}
+	log_line("sync: start");
+	auto const t0 = ::std::chrono::steady_clock::now();
 	app::app_config cfg_copy;
 	{
 		::std::lock_guard lk(st.mu);
@@ -185,6 +194,13 @@ auto do_sync(server_state& st) -> tj::value {
 		}
 	}
 	st.syncing = false;
+	auto const secs = ::std::chrono::duration_cast<::std::chrono::seconds>(
+	                      ::std::chrono::steady_clock::now() - t0)
+	                      .count();
+	::std::string summary;
+	for (auto&& s : out.statuses)
+		summary += ::std::format(" {}:{}", s.source, s.ok ? "ok" : s.error);
+	log_line(::std::format("sync: done in {}s —{}", secs, summary));
 	res.set("ok", true).set("sources", tj::to_value(out.statuses));
 	return res;
 }
@@ -425,6 +441,8 @@ int main(int argc, char** argv) {
 				if (fx.tasks_mutated) st.save_tasks();
 				rs.body = out.dump();
 			} catch (::std::exception const& e) {
+				log_line(::std::format("op error: {} — body: {}", e.what(),
+				                       rq.body.substr(0, 120)));
 				auto out = tj::value::obj();
 				out.set("ok", false).set("error", e.what());
 				rs.body = out.dump();

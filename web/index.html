@@ -211,13 +211,16 @@
 </div>
 
 <!-- 连接失败 -->
-<div id="conn" class="overlay" hidden>
+<div id="conn" class="overlay conn-top" hidden>
   <div class="mbox">
     <h3 id="connTitle">连不上后端服务</h3>
     <p id="connMsg" class="hint"></p>
-    <pre id="connCmd">taglens_server.exe --port 8787
-（完整命令见项目 README.md）</pre>
-    <div class="row right"><button id="btnRetry" type="button">重试</button></div>
+    <pre id="connCmd">双击项目目录的 start_taglens.cmd
+（完整说明见项目 README.md）</pre>
+    <div class="row right">
+      <button id="btnConnClose" class="mini" type="button">关闭</button>
+      <button id="btnRetry" type="button">重试</button>
+    </div>
   </div>
 </div>
 

@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <thread>
 
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -154,8 +155,13 @@ auto serve(int const port, http_handler const& h,
 		if (c == INVALID_SOCKET) continue;
 		DWORD const tv = 10000;
 		setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char const*>(&tv), sizeof tv);
-		handle_conn(c, h);
-		closesocket(c);
+		// one thread per connection: a slow request (manual tasks.sync runs
+		// subprocesses for many seconds) must never make the port unreachable —
+		// that reads as "backend down" in the UI. The handler owns its locking.
+		::std::thread([c, &h] {
+			handle_conn(c, h);
+			closesocket(c);
+		}).detach();
 	}
 }
 

@@ -23,9 +23,11 @@ const measure = t => measureCtx.measureText(t).width;
 // ---------------------------------------------------------------- dialogs (prompt/confirm are disabled in embedded webviews)
 
 function openDlg({ title, hint, input, value, placeholder, okText }) {
+  // a dialog is already open: cancel it first, never clobber its state
+  if (dlgState) closeDlg(dlgState.withInput ? null : false);
   return new Promise(resolve => {
     dlgState = { resolve, withInput: !!input };
-    $('#dlgTitle').textContent = title;
+    $('#dlgTitle').textContent = title || '';
     $('#dlgHint').textContent = hint || '';
     const inp = $('#dlgInput');
     inp.hidden = !input;
@@ -38,11 +40,12 @@ function openDlg({ title, hint, input, value, placeholder, okText }) {
 }
 
 function closeDlg(val) {
-  if (!dlgState) return;
+  // hide unconditionally: a state desync must never leave an unclosable
+  // dialog covering the page (z-top overlay = fully bricked UI)
   $('#dlg').hidden = true;
   const st = dlgState;
   dlgState = null;
-  st.resolve(val);
+  if (st) st.resolve(val);
 }
 
 // resolves string | null
@@ -145,9 +148,10 @@ function showConn(kind) {
     $('#connCmd').textContent = 'http://127.0.0.1:8787';
   } else {
     $('#connTitle').textContent = '连不上后端服务';
-    $('#connMsg').textContent = '服务可能没在运行。启动它然后点重试：';
+    $('#connMsg').textContent =
+      '刚才这一次请求没送达。服务如果没在跑，启动后点「重试」；在跑的话直接「重试」即可：';
     $('#connCmd').textContent =
-      'taglens_server.exe --port 8787\n（完整命令见项目 README.md）';
+      '双击项目目录的 start_taglens.cmd\n（完整说明见项目 README.md）';
   }
   box.hidden = false;
 }
@@ -1284,6 +1288,10 @@ function wire() {
   });
 
   $('#btnRetry').addEventListener('click', () => refresh());
+  $('#btnConnClose').addEventListener('click', hideConn);
+  $('#conn').addEventListener('click', ev => {
+    if (ev.target.id === 'conn') hideConn();
+  });
 
   // taskbar
   $('#taskAdd').addEventListener('submit', async ev => {
@@ -1332,7 +1340,8 @@ function wire() {
 
   window.addEventListener('keydown', ev => {
     if (ev.key !== 'Escape') return;
-    if (!$('#dlg').hidden) closeDlg(dlgState && dlgState.withInput ? null : false);
+    if (!$('#conn').hidden) hideConn();
+    else if (!$('#dlg').hidden) closeDlg(dlgState && dlgState.withInput ? null : false);
     else if (!$('#pm').hidden) $('#pm').hidden = true;
     else if (!$('#cfg').hidden) $('#cfg').hidden = true;
     else if (!$('#mgr').hidden) $('#mgr').hidden = true;

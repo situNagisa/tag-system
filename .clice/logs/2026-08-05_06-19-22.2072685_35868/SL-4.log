@@ -1,0 +1,3 @@
+[2026-08-05 14:19:22.261] [info] [thread 34844] [stateless_worker.cpp:375] Starting stateless worker
+[2026-08-05 14:19:22.276] [info] [thread 34844] [stateless_worker.cpp:419] Stateless worker ready, waiting for requests
+[2026-08-05 14:19:28.302] [info] [thread 4516] [stateless_worker.cpp:278] Index done: file=c:/Users/JDHC/projects/taglens/src/tasks.cpp, 65014 symbols, 3084ms

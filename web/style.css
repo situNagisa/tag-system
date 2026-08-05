@@ -314,6 +314,7 @@ path.edge.hl { stroke-width: 2.6; opacity: 1; }
   z-index: 40;
 }
 .overlay.top { z-index: 60; }
+.overlay.conn-top { z-index: 70; }  /* “后端失联”必须压在一切对话框之上，且可关闭 */
 .mbox {
   background: var(--card);
   border: 1px solid var(--line);
