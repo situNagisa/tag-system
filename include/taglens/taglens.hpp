@@ -1,30 +1,42 @@
 #pragma once
-// taglens — flat entities + self-referential tagging edges. Header-only, C++26.
+// taglens v2.1 — a global item pool + per-system tagging edges. Header-only, C++26.
 //
 // Model:
-//   node — item and tag are the same kind of row. "Being a tag" is a computed
-//          role (some node points an is-edge at you), never a schema type.
-//   edge — child --is--> parent : implication. Multi-parent DAG; no cycles in
-//          the alias-collapsed graph (checked on every insert).
-//          child --as--> parent : alias ("displays as"). Out-degree <= 1 per
-//          node, no alias cycles, and the merge it causes must not create an
-//          implication cycle.
-//   system — an independent tag namespace ("lens"). Nodes/edges/collections
-//          are hard-scoped to one system; exactly one system is active.
-//   collection — saved query + manual include/exclude patch (patch wins).
+//   item   — ONE global pool. Files, links, text snippets, images, 飞书会话/
+//            消息/日程/任务 — and TAGS — are all items. Items carry:
+//              label — display name          ref  — locator (path / url)
+//              kind  — content kind, app convention ("file", "url", "text",
+//                      "image", "lark-msg", ... and the special "tag")
+//              note  — the user's own free text
+//              meta  — structured per-kind fields filled by importers
+//                      (due date, event time, sender, ...)
+//              ext   — external identity for idempotent imports
+//                      ("lark-task:<guid>"), "" for none
+//   TAGS ARE A KIND: only an item with kind == item::tag_kind may be the
+//            parent of an edge. Tagging a thing never turns that thing into
+//            a tag — a file cannot be used as a label (v2.1 rule; the v2
+//            "tagness is a computed role" model让任何条目都能当标签，用户
+//            实际不需要，还会把文件误当标签挂出去).
+//   edge   — child --> parent: "child carries tag parent". Implication:
+//            tags can tag tags, forming a multi-parent DAG per system;
+//            cycles are rejected on insert with the offending path.
+//            EDGES BELONG TO ONE SYSTEM. Switching systems keeps every item
+//            and swaps every relationship — that is the whole point.
+//   system — an independent edge-space ("lens") over the shared pool. Exactly
+//            one system is active. Forking a system copies its EDGES only.
+//            Deleting a system deletes its edges; the pool is untouched.
 //   provenance — every edge records source: "human" | "rule:*" | "model:*".
-//          Only human/rule count as asserted; queries can filter on that.
-//   promote — the single explicit door for copying facts between systems.
-//          Inferred (model:*) edges do not cross it unless explicitly allowed.
+//            Only human/rule count as asserted; queries can filter on that.
+//
+//   (v2.1 removed the as-alias mechanism entirely — unused in practice and
+//    it doubled the invariant surface. Git history `18c79e1`+1 has it.)
 //
 // The library is pure: no I/O, no JSON, no networking. State crosses the
-// boundary through snapshot() / restore() as plain aggregates; serialization
-// is the caller's business.
+// boundary through to_snapshot() / restore() as plain aggregates.
 //
-// Error discipline (per coding standard): invalid input (unknown ids, cycle
-// requests, duplicate aliases) is a runtime condition -> tag_error; internal
-// invariants (canonical convergence, post-insert acyclicity) are logic bugs
-// -> contracts / contract_assert.
+// Error discipline: invalid input (unknown ids, non-tag parents, cycle
+// requests) is a runtime condition -> tag_error; internal invariants are
+// logic bugs -> contracts / contract_assert.
 //
 // Build: -std=c++26 -fcontracts
 #include <algorithm>
@@ -48,64 +60,63 @@ struct tag_error : ::std::runtime_error {
 	using runtime_error::runtime_error;
 };
 
-enum class edge_kind { is, as };
-
-constexpr auto kind_name(edge_kind const k) noexcept -> char const* {
-	return k == edge_kind::is ? "is" : "as";
-}
-
-constexpr auto kind_from_name(::std::string_view const s) -> edge_kind {
-	if (s == "is") return edge_kind::is;
-	if (s == "as") return edge_kind::as;
-	throw tag_error("未知的边类型: " + ::std::string(s));
-}
-
 // "human" and "rule:*" are asserted facts; "model:*" is inference.
 constexpr auto is_asserted(::std::string_view const source) noexcept -> bool {
 	return source == "human" || source.starts_with("rule:");
 }
 
+// system 是**纯内部**的：只剩一个，用来给所有边当挂靠点（snapshot::base）。
+// 界面上看不到它。
 struct system {
 	::std::string id, name;
 	::std::int64_t created = 0;
 	bool archived = false;
 };
 
-struct node {
-	::std::string id, system_id, label, ref;
+// v6 起透镜是**过滤器**：一组用户挑进来的条目（`members`，标签和非标签都行）。
+// 语义（三个视图一视同仁）：
+//   · members 里的**标签** → 把它标记的一切都包含进来（整棵子树）；
+//   · members 里的**非标签条目** → 只包含它自己；
+//   · 上面这些东西的**祖先标签只是"画出来"**（让人看得到层级），并不因此把
+//     那些祖先标签的其他孩子也带进来 —— 这是"显示"和"包含"的区别，别混。
+// （v5 那版透镜=一个标签、只看它底下的子树；用户要的是能自己挑一组东西。）
+struct lens {
+	::std::string id, name;
+	::std::vector<::std::string> members;   // 条目 id，按用户加进来的顺序
 	::std::int64_t created = 0;
 };
 
+struct item {
+	static constexpr char const* tag_kind = "tag";
+
+	::std::string id, label, ref, kind, note, ext;
+	::std::map<::std::string, ::std::string> meta;  // per-kind structured fields
+	::std::int64_t created = 0;
+
+	[[nodiscard]] auto is_tag() const noexcept -> bool { return kind == tag_kind; }
+};
+
 struct edge {
-	::std::string system_id, child, parent;
-	edge_kind kind = edge_kind::is;
+	::std::string system_id, child, parent;  // parent is always a tag item
 	::std::string source = "human";  // "human" | "rule:<name>" | "model:<name>@<ver>"
 	double confidence = 1.0;
 	::std::int64_t created = 0;
 };
 
-struct collection {
-	::std::string id, system_id, name, query;
-	::std::flat_map<::std::string, int> patch;  // node id -> +1 include / -1 exclude
-};
-
 // Full store state as plain aggregates — the persistence exchange format.
 struct snapshot {
-	::std::string active;
+	int version = 6;
+	::std::string active;   // 选中的过滤器 id；空 = 「无」，看全部
+	::std::string base;     // 全局那套标签关系挂在哪个 system 下（所有边同一个）
+	::std::vector<lens> lenses;   // 过滤器，按用户排的顺序
 	::std::vector<system> systems;
-	::std::vector<node> nodes;
+	::std::vector<item> items;
 	::std::vector<edge> edges;
-	::std::vector<collection> collections;
 };
 
 struct query_options {
 	bool asserted_only = false;
 	double min_confidence = 0.0;
-};
-
-struct promote_options {
-	bool include_closure = true;
-	bool include_inferred = false;
 };
 
 namespace detail {
@@ -156,7 +167,7 @@ constexpr auto glob_match(::std::string_view const pat0, ::std::string_view cons
 // Syntax: whitespace = AND, OR/|, -term = NOT, (..) groups, "quoted term",
 // * wildcard. Special terms: name:<glob> (own label), has:ref,
 // is:tag / is:item / is:tagged / is:untagged. Everything else matches the
-// labels (including alias spellings) of the node's effective tags.
+// labels of the item's effective tags in the queried system.
 
 struct token {
 	enum class kind { lparen, rparen, negate, alt, term } k;
@@ -264,17 +275,16 @@ struct query_parser {
 };
 
 struct eval_context {
-	node const* nd;
+	item const* it;
 	::std::set<::std::string> const* eff_labels;
-	bool tag_role;
 	bool tagged;
 };
 
 inline auto eval_term(::std::string_view const term, eval_context const& c) -> bool {
-	if (term.starts_with("name:")) return glob_match(term.substr(5), c.nd->label);
-	if (term == "has:ref") return !c.nd->ref.empty();
-	if (term == "is:tag") return c.tag_role;
-	if (term == "is:item") return !c.tag_role;
+	if (term.starts_with("name:")) return glob_match(term.substr(5), c.it->label);
+	if (term == "has:ref") return !c.it->ref.empty();
+	if (term == "is:tag") return c.it->is_tag();
+	if (term == "is:item") return !c.it->is_tag();
 	if (term == "is:tagged") return c.tagged;
 	if (term == "is:untagged") return !c.tagged;
 	return ::std::ranges::any_of(*c.eff_labels,
@@ -298,7 +308,7 @@ inline auto eval_query(query_node const& q, eval_context const& c) -> bool {
 }  // namespace detail
 
 struct store {
-	// -- systems (lenses) ---------------------------------------------------
+	// -- systems (lenses over the shared pool) --------------------------------
 
 	auto create_system(::std::string_view const name, bool const activate = true) -> system {
 		system s;
@@ -311,45 +321,27 @@ struct store {
 		return s;
 	}
 
-	// Deep copy of one system: nodes/edges/collections duplicated under fresh
-	// ids, mutations on the fork never touch the source.
+	void rename_system(::std::string_view const id, ::std::string_view const name) {
+		auto const it = _systems.find(::std::string(id));
+		if (it == _systems.end()) throw tag_error("系统不存在");
+		auto const trimmed = detail::trim(name);
+		if (trimmed.empty()) throw tag_error("名称不能为空");
+		it->second.name = trimmed;
+	}
+
+	// Fork = copy the EDGES into a fresh system. Items are global and shared.
 	auto fork_system(::std::string_view const src_id, ::std::string_view const name) -> system {
 		auto const src = find_system(src_id);
 		if (!src) throw tag_error("系统不存在");
 		auto const trimmed = detail::trim(name);
-		auto const new_name = trimmed.empty() ? src->name + " (fork)" : trimmed;
-
-		auto const src_nodes = nodes_of(src_id);
+		auto const ns = create_system(trimmed.empty() ? src->name + " (fork)" : trimmed, false);
 		auto const src_edges = edges_of(src_id);
-		auto const src_cols = collections_of(src_id);
-
-		auto const ns = create_system(new_name, false);
-		::std::map<::std::string, ::std::string> remap;
-		for (auto&& n0 : src_nodes) {
-			auto n = n0;
-			n.id = fresh_id();
-			n.system_id = ns.id;
-			remap[n0.id] = n.id;
-			_nodes[n.id] = ::std::move(n);
-		}
 		for (auto&& e0 : src_edges) {
 			auto e = e0;
 			e.system_id = ns.id;
-			e.child = remap[e0.child];
-			e.parent = remap[e0.parent];
 			_edges.push_back(::std::move(e));
 		}
-		for (auto&& c0 : src_cols) {
-			collection c;
-			c.id = fresh_id();
-			c.system_id = ns.id;
-			c.name = c0.name;
-			c.query = c0.query;
-			for (auto&& [nid, action] : c0.patch)
-				if (auto const it = remap.find(nid); it != remap.end()) c.patch[it->second] = action;
-			_collections[c.id] = ::std::move(c);
-		}
-		return *find_system(ns.id);
+		return ns;
 	}
 
 	void set_archived(::std::string_view const id, bool const archived) {
@@ -359,20 +351,84 @@ struct store {
 		ensure_active_valid();
 	}
 
+	// v4 起删透镜**不再删关系**：关系是全局唯一的一套，只是恰好挂在 base 底下。
+	// 删掉的如果正好是 base，ensure_base_valid 会把边搬到另一个 system。
 	void delete_system(::std::string_view const id) {
 		if (!find_system(id)) throw tag_error("系统不存在");
-		erase_if_map(_nodes, [&](auto&& n) { return n.system_id == id; });
-		::std::erase_if(_edges, [&](auto&& e) { return e.system_id == id; });
-		erase_if_map(_collections, [&](auto&& c) { return c.system_id == id; });
 		_systems.erase(::std::string(id));
 		ensure_active_valid();
+		ensure_base_valid();
 	}
 
+	// 选中一块过滤器；空 = 「无」，看全部
 	void set_active(::std::string_view const id) {
-		auto const s = find_system(id);
-		if (!s) throw tag_error("系统不存在");
-		if (s->archived) throw tag_error("系统已归档，请先恢复");
+		if (id.empty()) {
+			_active.clear();
+			return;
+		}
+		if (!find_lens(id)) throw tag_error("这个过滤器不存在");
 		_active = ::std::string(id);
+	}
+
+	[[nodiscard]] auto base() const noexcept -> ::std::string const& { return _base; }
+
+	// -- 过滤器（v6：一组挑进来的条目，见 struct lens 的注释） ------------------
+
+	[[nodiscard]] auto lenses() const -> ::std::vector<lens> const& { return _lenses; }
+
+	[[nodiscard]] auto find_lens(::std::string_view const id) const -> ::std::optional<lens> {
+		auto const it = ::std::ranges::find(_lenses, id, &lens::id);
+		return it == _lenses.end() ? ::std::nullopt : ::std::optional(*it);
+	}
+
+	// 新建一个空过滤器；名字重了不拦（同名不同集合是合理需求）
+	auto add_lens(::std::string_view const name) -> lens {
+		auto const nm = detail::trim(name);
+		if (nm.empty()) throw tag_error("过滤器名不能为空");
+		lens f;
+		do f.id = "lens:" + fresh_id();
+		while (find_lens(f.id));
+		f.name = nm;
+		f.created = detail::now_sec();
+		_lenses.push_back(f);
+		return f;
+	}
+
+	void rename_lens(::std::string_view const id, ::std::string_view const name) {
+		auto* const f = lens_mut(id);
+		auto const nm = detail::trim(name);
+		if (nm.empty()) throw tag_error("过滤器名不能为空");
+		f->name = nm;
+	}
+
+	void delete_lens(::std::string_view const id) {
+		if (!find_lens(id)) throw tag_error("这个过滤器不存在");
+		::std::erase_if(_lenses, [&](auto&& f) { return f.id == id; });
+		if (_active == id) _active.clear();
+	}
+
+	// 往过滤器里加一项（幂等）。标签和非标签都收——语义差别在**读**的时候。
+	void lens_add(::std::string_view const id, ::std::string_view const item_id) {
+		auto* const f = lens_mut(id);
+		if (!_items.contains(::std::string(item_id))) throw tag_error("条目不存在");
+		if (::std::ranges::find(f->members, item_id) == f->members.end())
+			f->members.emplace_back(item_id);
+	}
+
+	void lens_del(::std::string_view const id, ::std::string_view const item_id) {
+		auto* const f = lens_mut(id);
+		::std::erase(f->members, ::std::string(item_id));
+	}
+
+	// 拖动排序：把 id 挪到 before 之前；before 为空 = 挪到末尾
+	void move_lens(::std::string_view const id, ::std::string_view const before) {
+		auto const it = ::std::ranges::find(_lenses, id, &lens::id);
+		if (it == _lenses.end()) throw tag_error("这个过滤器不存在");
+		auto const moved = *it;
+		_lenses.erase(it);
+		auto const at = before.empty() ? _lenses.end()
+		                               : ::std::ranges::find(_lenses, before, &lens::id);
+		_lenses.insert(at, moved);
 	}
 
 	[[nodiscard]] auto active() const noexcept -> ::std::string const& { return _active; }
@@ -389,150 +445,192 @@ struct store {
 		return out;
 	}
 
-	// -- nodes --------------------------------------------------------------
+	// -- items (the global pool) ----------------------------------------------
 
-	auto add_node(::std::string_view const sys, ::std::string_view const label,
-	              ::std::string_view const ref = {}) -> node {
-		if (!find_system(sys)) throw tag_error("系统不存在");
+	auto add_item(::std::string_view const label, ::std::string_view const ref = {},
+	              ::std::string_view const kind = {}, ::std::string_view const note = {},
+	              ::std::string_view const ext = {},
+	              ::std::map<::std::string, ::std::string> meta = {}) -> item {
 		auto const l = detail::trim(label);
 		if (l.empty()) throw tag_error("名称不能为空");
-		node n;
+		item n;
 		n.id = fresh_id();
-		n.system_id = ::std::string(sys);
 		n.label = l;
 		n.ref = detail::trim(ref);
+		n.kind = detail::trim(kind);
+		n.note = ::std::string(note);
+		n.ext = detail::trim(ext);
+		n.meta = ::std::move(meta);
 		n.created = detail::now_sec();
-		_nodes[n.id] = n;
+		_items[n.id] = n;
 		return n;
 	}
 
-	void rename_node(::std::string_view const id, ::std::string_view const label) {
-		auto const it = _nodes.find(::std::string(id));
-		if (it == _nodes.end()) throw tag_error("节点不存在");
+	void rename_item(::std::string_view const id, ::std::string_view const label) {
+		auto const it = _items.find(::std::string(id));
+		if (it == _items.end()) throw tag_error("条目不存在");
 		auto const l = detail::trim(label);
 		if (l.empty()) throw tag_error("名称不能为空");
 		it->second.label = l;
 	}
 
-	void delete_node(::std::string_view const id) {
-		if (!_nodes.contains(::std::string(id))) throw tag_error("节点不存在");
-		_nodes.erase(::std::string(id));
+	void update_item(::std::string_view const id, ::std::string_view const ref,
+	                 ::std::string_view const kind, ::std::string_view const note) {
+		auto const it = _items.find(::std::string(id));
+		if (it == _items.end()) throw tag_error("条目不存在");
+		auto const new_kind = detail::trim(kind);
+		// demoting a tag to a content kind would orphan its edges invisibly
+		if (it->second.is_tag() && new_kind != item::tag_kind) {
+			for (auto&& e : _edges)
+				if (e.parent == id)
+					throw tag_error("「" + it->second.label +
+					                "」还是标签（有条目挂着它），不能改成其他类型");
+		}
+		it->second.ref = detail::trim(ref);
+		it->second.kind = new_kind;
+		it->second.note = ::std::string(note);
+	}
+
+	void set_meta(::std::string_view const id, ::std::map<::std::string, ::std::string> meta) {
+		auto const it = _items.find(::std::string(id));
+		if (it == _items.end()) throw tag_error("条目不存在");
+		it->second.meta = ::std::move(meta);
+	}
+
+	// Removes the item from the pool AND its edges in every system.
+	void delete_item(::std::string_view const id) {
+		if (!_items.contains(::std::string(id))) throw tag_error("条目不存在");
+		_items.erase(::std::string(id));
+		for (auto&& f : _lenses) ::std::erase(f.members, ::std::string(id));   // 过滤器里也剪掉
 		::std::erase_if(_edges, [&](auto&& e) { return e.child == id || e.parent == id; });
-		for (auto&& [_, c] : _collections) c.patch.erase(::std::string(id));
 	}
 
-	[[nodiscard]] auto find_node(::std::string_view const id) const -> ::std::optional<node> {
-		auto const it = _nodes.find(::std::string(id));
-		return it == _nodes.end() ? ::std::nullopt : ::std::optional(it->second);
+	[[nodiscard]] auto find_item(::std::string_view const id) const -> ::std::optional<item> {
+		auto const it = _items.find(::std::string(id));
+		return it == _items.end() ? ::std::nullopt : ::std::optional(it->second);
 	}
 
-	[[nodiscard]] auto nodes_of(::std::string_view const sys) const -> ::std::vector<node> {
-		auto out = _nodes | ::std::views::values |
-		           ::std::views::filter([&](auto&& n) { return n.system_id == sys; }) |
-		           ::std::ranges::to<::std::vector>();
-		::std::ranges::sort(out, {}, &node::label);
+	[[nodiscard]] auto items() const -> ::std::vector<item> {
+		auto out = _items | ::std::views::values | ::std::ranges::to<::std::vector>();
+		::std::ranges::sort(out, [](auto&& a, auto&& b) {
+			if (a.label != b.label) return a.label < b.label;
+			return a.id < b.id;
+		});
 		return out;
 	}
 
-	// Label lookup; with prefer_tag_role, a node already used as a tag wins
-	// over a mere same-label item (so tag.apply reuses the tag, not the item).
-	[[nodiscard]] auto find_by_label(::std::string_view const sys, ::std::string_view const label,
-	                                 bool const prefer_tag_role = true) const
-	    -> ::std::optional<node> {
+	// The tag with this label (oldest wins). Content items with the same
+	// label are invisible here — a file can never be picked up as a tag.
+	[[nodiscard]] auto find_tag(::std::string_view const label) const
+	    -> ::std::optional<item> {
 		auto const l = detail::trim(label);
-		::std::optional<node> first;
-		for (auto&& [id, n] : _nodes) {
-			if (n.system_id != sys || n.label != l) continue;
-			if (!first) first = n;
-			if (!prefer_tag_role) return n;
-			for (auto&& e : _edges)
-				if (e.kind == edge_kind::is && e.parent == id) return n;
+		::std::optional<item> best;
+		for (auto&& [id, n] : _items) {
+			if (!n.is_tag() || n.label != l) continue;
+			if (!best || n.created < best->created) best = n;
 		}
-		return first;
+		return best;
 	}
 
-	// -- edges ----------------------------------------------------------------
-	// Throws tag_error on: unknown/cross-system/self endpoints, duplicates,
-	// alias out-degree > 1, and any insert whose alias-collapsed projection
-	// would contain an implication cycle (message carries the cycle path).
+	// find the tag or create it (the only door tag.apply needs)
+	auto ensure_tag(::std::string_view const label) -> item {
+		if (auto const t = find_tag(label)) return *t;
+		return add_item(label, "", item::tag_kind);
+	}
 
-	void add_edge(::std::string_view const child, ::std::string_view const parent,
-	              edge_kind const kind, ::std::string_view const source = "human",
-	              double confidence = 1.0) {
-		auto const c = find_node(child);
-		auto const p = find_node(parent);
-		if (!c || !p) throw tag_error("节点不存在");
-		if (c->system_id != p->system_id) throw tag_error("不能跨系统连边");
-		if (child == parent) throw tag_error("不能连到自己");
+	[[nodiscard]] auto find_by_ext(::std::string_view const ext) const
+	    -> ::std::optional<item> {
+		if (detail::trim(ext).empty()) return ::std::nullopt;
+		for (auto&& [id, n] : _items)
+			if (n.ext == ext) return n;
+		return ::std::nullopt;
+	}
+
+	// -- edges (scoped to one system; parent must be a tag) ---------------------
+
+	// 返回这一次打标签**顺手换掉了哪些更笼统的父标签**（见下面 v6 规则），
+	// 调用方拿它给用户一句人话；不关心就忽略返回值。
+	auto add_edge(::std::string_view const sys, ::std::string_view const child,
+	              ::std::string_view const parent, ::std::string_view const source = "human",
+	              double confidence = 1.0) -> ::std::vector<::std::string> {
+		if (!find_system(sys)) throw tag_error("系统不存在");
+		auto const c = find_item(child);
+		auto const p = find_item(parent);
+		if (!c || !p) throw tag_error("条目不存在");
+		if (child == parent) throw tag_error("不能给自己打自己");
+		if (!p->is_tag())
+			throw tag_error("「" + p->label + "」不是标签，不能当标签用（只有标签能被打上）");
 		for (auto&& e : _edges)
-			if (e.child == child && e.parent == parent && e.kind == kind)
-				throw tag_error("这条边已存在");
+			if (e.system_id == sys && e.child == child && e.parent == parent)
+				throw tag_error("已经打过这个标签了");
+
+		// v6 规则：**一个条目身上的标签之间不许有蕴含关系**（父子同时挂着 = 冗余，
+		// 而且会让"这一项属于哪一层"变得说不清）。两个方向不对称，这是用户定的：
+		//   · 已经挂了**更具体的**（parent 的后代）→ 拒绝，让人知道更细的已经在了；
+		//   · 已经挂了**更笼统的**（parent 的祖先）→ 静默换成新的这个，返回换掉了谁。
+		auto const adj = adjacency(sys, {});
+		auto const pstr = ::std::string(parent);
+		if (auto const cur = reach_from(::std::string(child), adj); cur.contains(pstr)) {
+			// 找出是哪个更具体的标签蕴含了它，好把话说清楚
+			::std::string via;
+			for (auto&& e : _edges) {
+				if (e.system_id != sys || e.child != child) continue;
+				if (reach_from(e.parent, adj).contains(pstr)) {
+					auto const q = find_item(e.parent);
+					via = q ? q->label : e.parent;
+					break;
+				}
+			}
+			throw tag_error("「" + p->label + "」是「" + via + "」的上级标签，已经隐含在里面了" +
+			                "——要改成上级标签，先把「" + via + "」去掉");
+		}
+		// reach_from 给的是**严格祖先**（不含自己），正好：凡是新标签的祖先，
+		// 挂在这个条目身上就是更笼统的那一层，直接换掉。
+		auto const pset = reach_from(pstr, adj);
+		::std::vector<edge> removed;
+		::std::vector<::std::string> superseded;
+		for (auto&& e : _edges)
+			if (e.system_id == sys && e.child == child && pset.contains(e.parent)) {
+				removed.push_back(e);
+				superseded.push_back(e.parent);
+			}
+		::std::erase_if(_edges, [&](auto&& e) {
+			return e.system_id == sys && e.child == child && pset.contains(e.parent);
+		});
+
 		confidence = ::std::clamp(confidence, 0.0, 1.0);
 
-		if (kind == edge_kind::is && canonical(child) == canonical(parent))
-			throw tag_error("'" + c->label + "' 与 '" + p->label +
-			                "' 是同一标签的别名，蕴含无意义");
-
-		if (kind == edge_kind::as) {
-			for (auto&& e : _edges)
-				if (e.kind == edge_kind::as && e.child == child)
-					throw tag_error("'" + c->label + "' 已有别名指向；as 出度不能超过 1");
-			// walking the alias chain from the new parent must never reach child
-			auto cur = ::std::string(parent);
-			::std::set<::std::string> guard{::std::string(child)};
-			for (;;) {
-				if (!guard.insert(cur).second) throw tag_error("别名关系会成环，已拒绝");
-				auto const nxt = alias_parent_of(cur);
-				if (!nxt) break;
-				cur = *nxt;
-			}
-		}
-
 		edge e;
-		e.system_id = c->system_id;
+		e.system_id = ::std::string(sys);
 		e.child = ::std::string(child);
 		e.parent = ::std::string(parent);
-		e.kind = kind;
 		auto const src = detail::trim(source);
 		e.source = src.empty() ? "human" : src;
 		e.confidence = confidence;
 		e.created = detail::now_sec();
 		_edges.push_back(::std::move(e));
 
-		// full recheck on the alias-collapsed graph: an as-edge can merge two
-		// nodes and thereby close an implication loop that neither relation
-		// shows alone — insert first, verify, roll back on failure
-		if (auto const cyc = find_is_cycle(c->system_id); !cyc.empty()) {
+		// insert first, verify, roll back on failure — the cycle message
+		// carries the offending path
+		if (auto const cyc = find_cycle(sys); !cyc.empty()) {
 			_edges.pop_back();
+			// 被"取代"删掉的那几条也要还回去，否则一次失败的插入会顺手吃掉边
+			for (auto&& e : removed) _edges.push_back(e);
 			::std::string path;
 			for (::std::size_t i = 0; i < cyc.size(); i++) {
-				auto const n2 = find_node(cyc[i]);
+				auto const n2 = find_item(cyc[i]);
 				path += n2 ? n2->label : cyc[i];
 				if (i + 1 < cyc.size()) path += " → ";
 			}
-			throw tag_error(::std::string(kind == edge_kind::is ? "蕴含" : "别名") +
-			                "会导致循环，已拒绝: " + path);
+			throw tag_error("会导致循环，已拒绝: " + path);
 		}
-		if (kind == edge_kind::as) {
-			// an alias merge must not degenerate any existing implication into
-			// a self-loop (would be silently dropped by projection otherwise)
-			for (auto&& e2 : _edges) {
-				if (e2.system_id != c->system_id || e2.kind != edge_kind::is) continue;
-				if (canonical(e2.child) == canonical(e2.parent)) {
-					_edges.pop_back();
-					auto const a2 = find_node(e2.child);
-					auto const b2 = find_node(e2.parent);
-					throw tag_error("该别名会让蕴含边 '" + (a2 ? a2->label : e2.child) + " → " +
-					                (b2 ? b2->label : e2.parent) + "' 退化为自环，已拒绝");
-				}
-			}
-		}
+		return superseded;
 	}
 
-	void remove_edge(::std::string_view const child, ::std::string_view const parent,
-	                 edge_kind const kind) {
+	void remove_edge(::std::string_view const sys, ::std::string_view const child,
+	                 ::std::string_view const parent) {
 		auto const it = ::std::ranges::find_if(_edges, [&](auto&& e) {
-			return e.child == child && e.parent == parent && e.kind == kind;
+			return e.system_id == sys && e.child == child && e.parent == parent;
 		});
 		if (it == _edges.end()) throw tag_error("边不存在");
 		_edges.erase(it);
@@ -543,45 +641,31 @@ struct store {
 		       ::std::ranges::to<::std::vector>();
 	}
 
-	// -- resolution pipeline --------------------------------------------------
+	// -- resolution (per system) --------------------------------------------------
 
-	// follow the as-chain to its end: the node's identity after alias merge
-	[[nodiscard]] auto canonical(::std::string_view const id) const -> ::std::string {
-		auto cur = ::std::string(id);
-		::std::set<::std::string> seen;
-		for (;;) {
-			// a revisit means an alias cycle survived insertion checks — logic bug
-			auto const first_visit = seen.insert(cur).second;
-			contract_assert(first_visit);
-			auto const nxt = alias_parent_of(cur);
-			if (!nxt) return cur;
-			cur = *nxt;
-		}
-	}
-
-	// everything reachable from canonical(id) over the alias-collapsed
-	// is-graph — the implication closure, as canonical ids
-	[[nodiscard]] auto effective_tags(::std::string_view const id,
+	// everything reachable from `id` over the is-graph of `sys` — the
+	// implication closure (direct tags + their ancestors)
+	[[nodiscard]] auto effective_tags(::std::string_view const sys, ::std::string_view const id,
 	                                  query_options const opt = {}) const
 	    -> ::std::set<::std::string> {
-		auto const nd = find_node(id);
-		if (!nd) throw tag_error("节点不存在");
-		auto const adj = projected_is(nd->system_id, opt);
-		return reach_from(canonical(id), adj);
+		if (!find_item(id)) throw tag_error("条目不存在");
+		if (!find_system(sys)) throw tag_error("系统不存在");
+		auto const adj = adjacency(sys, opt);
+		return reach_from(::std::string(id), adj);
 	}
 
 	[[nodiscard]] auto effective_all(::std::string_view const sys,
 	                                 query_options const opt = {}) const
 	    -> ::std::map<::std::string, ::std::set<::std::string>> {
-		auto const adj = projected_is(sys, opt);
+		auto const adj = adjacency(sys, opt);
 		::std::map<::std::string, ::std::set<::std::string>> out;
-		for (auto&& [id, n] : _nodes)
-			if (n.system_id == sys) out[id] = reach_from(canonical(id), adj);
+		for (auto&& [id, n] : _items) out[id] = reach_from(id, adj);
 		return out;
 	}
 
-	// -- query ------------------------------------------------------------------
-	// Empty expr matches all nodes of the system. Results sorted by label.
+	// -- query -----------------------------------------------------------------
+	// Evaluated over the WHOLE pool with the edges of `sys`. Empty expr matches
+	// every item. Results sorted by label.
 
 	[[nodiscard]] auto query(::std::string_view const sys, ::std::string_view const expr,
 	                         query_options const opt = {}) const -> ::std::vector<::std::string> {
@@ -592,27 +676,15 @@ struct store {
 			ast = qp.expr();
 			if (qp._i != toks.size()) throw tag_error("查询语法错误：多余的 ')'");
 		}
-		auto const adj = projected_is(sys, opt);
-		// canonical id -> every label that collapses onto it (so both alias
-		// spellings are searchable, Hydrus-sibling style)
-		::std::map<::std::string, ::std::set<::std::string>> labels_of;
-		for (auto&& [id, n] : _nodes)
-			if (n.system_id == sys) labels_of[canonical(id)].insert(n.label);
-		::std::set<::std::string> tag_role;
-		for (auto&& e : _edges)
-			if (e.system_id == sys && e.kind == edge_kind::is) tag_role.insert(e.parent);
-
+		auto const adj = adjacency(sys, opt);
 		::std::vector<::std::string> out;
-		for (auto&& [id, nd] : _nodes) {
-			if (nd.system_id != sys) continue;
-			auto const eff = reach_from(canonical(id), adj);
+		for (auto&& [id, nd] : _items) {
+			auto const eff = reach_from(id, adj);
 			::std::set<::std::string> eff_labels;
 			for (auto&& t : eff)
-				if (auto const it = labels_of.find(t); it != labels_of.end())
-					eff_labels.insert(it->second.begin(), it->second.end());
-			detail::eval_context const c{.nd = &nd,
+				if (auto const n = find_item(t)) eff_labels.insert(n->label);
+			detail::eval_context const c{.it = &nd,
 			                             .eff_labels = &eff_labels,
-			                             .tag_role = tag_role.contains(id),
 			                             .tagged = !eff.empty()};
 			if (detail::eval_query(ast, c)) out.push_back(id);
 		}
@@ -620,194 +692,68 @@ struct store {
 		return out;
 	}
 
-	// -- collections -------------------------------------------------------------
-
-	auto create_collection(::std::string_view const sys, ::std::string_view const name,
-	                       ::std::string_view const query) -> collection {
-		if (!find_system(sys)) throw tag_error("系统不存在");
-		collection c;
-		c.id = fresh_id();
-		c.system_id = ::std::string(sys);
-		auto const n = detail::trim(name);
-		auto const q = detail::trim(query);
-		c.name = n.empty() ? (q.empty() ? "collection" : q) : n;
-		c.query = ::std::string(query);
-		_collections[c.id] = c;
-		return c;
-	}
-
-	void set_collection_query(::std::string_view const id, ::std::string_view const query) {
-		auto const it = _collections.find(::std::string(id));
-		if (it == _collections.end()) throw tag_error("collection 不存在");
-		it->second.query = ::std::string(query);
-	}
-
-	// action: +1 force-include, -1 force-exclude, 0 clear the patch entry
-	void patch_collection(::std::string_view const id, ::std::string_view const node_id,
-	                      int const action) {
-		auto const it = _collections.find(::std::string(id));
-		if (it == _collections.end()) throw tag_error("collection 不存在");
-		if (action == 0) {
-			it->second.patch.erase(::std::string(node_id));
-			return;
-		}
-		auto const n = find_node(node_id);
-		if (!n || n->system_id != it->second.system_id)
-			throw tag_error("节点不在该 collection 的系统中");
-		it->second.patch[::std::string(node_id)] = action > 0 ? 1 : -1;
-	}
-
-	void delete_collection(::std::string_view const id) {
-		if (!_collections.erase(::std::string(id))) throw tag_error("collection 不存在");
-	}
-
-	[[nodiscard]] auto find_collection(::std::string_view const id) const
-	    -> ::std::optional<collection> {
-		auto const it = _collections.find(::std::string(id));
-		return it == _collections.end() ? ::std::nullopt : ::std::optional(it->second);
-	}
-
-	[[nodiscard]] auto collections_of(::std::string_view const sys) const
-	    -> ::std::vector<collection> {
-		auto out = _collections | ::std::views::values |
-		           ::std::views::filter([&](auto&& c) { return c.system_id == sys; }) |
-		           ::std::ranges::to<::std::vector>();
-		::std::ranges::sort(out, {}, &collection::name);
-		return out;
-	}
-
-	// query base + manual patch; the patch always wins (USD includes/excludes)
-	[[nodiscard]] auto materialize(::std::string_view const id,
-	                               query_options const opt = {}) const
-	    -> ::std::vector<::std::string> {
-		auto const c = find_collection(id);
-		if (!c) throw tag_error("collection 不存在");
-		::std::set<::std::string> result;
-		if (!detail::trim(c->query).empty())
-			for (auto&& nid : query(c->system_id, c->query, opt)) result.insert(nid);
-		for (auto&& [nid, action] : c->patch) {
-			if (!_nodes.contains(nid)) continue;  // stale patch entries are inert
-			if (action > 0) result.insert(nid);
-			else result.erase(nid);
-		}
-		auto out = result | ::std::ranges::to<::std::vector>();
-		sort_by_label(out);
-		return out;
-	}
-
-	// -- promote ---------------------------------------------------------------
-	// Copies the given nodes from src into dst (label-matched dedupe),
-	// optionally expanding each with its alias chain + implication closure,
-	// then copies the edges among the copied set. Returns copied node count.
-	// Inferred (model:*) edges cross only with include_inferred — inference
-	// may be plentiful in a throwaway lens, but entering a long-lived system
-	// requires a human.
-
-	auto promote(::std::string_view const src_sys, ::std::vector<::std::string> const& node_ids,
-	             ::std::string_view const dst_sys, promote_options const opt = {}) -> int {
-		if (!find_system(src_sys)) throw tag_error("来源系统不存在");
-		auto const dst = find_system(dst_sys);
-		if (!dst) throw tag_error("目标系统不存在");
-		if (src_sys == dst_sys) throw tag_error("来源与目标是同一个系统");
-		if (dst->archived) throw tag_error("目标系统已归档");
-
-		::std::set<::std::string> sel;
-		for (auto&& id : node_ids) {
-			auto const n = find_node(id);
-			if (!n || n->system_id != src_sys) throw tag_error("节点不在来源系统中: " + id);
-			sel.insert(id);
-		}
-		if (sel.empty()) throw tag_error("没有选中任何节点");
-
-		if (opt.include_closure) {
-			auto const adj = projected_is(
-			    src_sys, {.asserted_only = !opt.include_inferred, .min_confidence = 0});
-			auto const seed = sel | ::std::ranges::to<::std::vector>();
-			for (auto&& id : seed) {
-				auto cur = id;
-				::std::set<::std::string> guard;
-				while (guard.insert(cur).second) {
-					sel.insert(cur);
-					auto const nxt = alias_parent_of(cur);
-					if (!nxt) break;
-					cur = *nxt;
-				}
-				for (auto&& t : reach_from(canonical(id), adj)) sel.insert(t);
-			}
-		}
-
-		::std::map<::std::string, ::std::string> remap;
-		for (auto&& id : sel) {
-			auto const n = find_node(id);
-			auto const ex = find_by_label(dst_sys, n->label, true);
-			remap[id] = ex ? ex->id : add_node(dst_sys, n->label, n->ref).id;
-		}
-
-		auto const to_copy =
-		    _edges | ::std::views::filter([&](auto&& e) {
-			    return e.system_id == src_sys && sel.contains(e.child) && sel.contains(e.parent) &&
-			           (opt.include_inferred || is_asserted(e.source));
-		    }) |
-		    ::std::ranges::to<::std::vector>();
-		for (auto&& e : to_copy) {
-			try {
-				add_edge(remap[e.child], remap[e.parent], e.kind, e.source, e.confidence);
-			} catch (tag_error const&) {
-				// duplicate in destination, or an invariant would break there — skip
-			}
-		}
-		return static_cast<int>(remap.size());
-	}
-
 	// -- persistence exchange ----------------------------------------------------
 	// The library does no I/O; serialize the snapshot however you like.
 
 	[[nodiscard]] auto to_snapshot() const -> snapshot {
-		return {.active = _active,
+		return {.version = 6,
+		        .active = _active,
+		        .base = _base,
+		        .lenses = _lenses,
 		        .systems = _systems | ::std::views::values | ::std::ranges::to<::std::vector>(),
-		        .nodes = _nodes | ::std::views::values | ::std::ranges::to<::std::vector>(),
-		        .edges = _edges,
-		        .collections =
-		            _collections | ::std::views::values | ::std::ranges::to<::std::vector>()};
+		        .items = _items | ::std::views::values | ::std::ranges::to<::std::vector>(),
+		        .edges = _edges};
 	}
 
-	// Tolerant reconstruction: entities referencing unknown owners are
-	// dropped, a usable active system is guaranteed afterwards.
+	// Tolerant reconstruction: entities referencing unknown owners — and
+	// edges whose parent is not a tag — are dropped; a usable active system
+	// is guaranteed afterwards.
 	static auto restore(snapshot const& snap) -> store {
 		store s;
 		for (auto&& sys : snap.systems)
 			if (!sys.id.empty()) s._systems[sys.id] = sys;
-		for (auto&& n : snap.nodes)
-			if (!n.id.empty() && s._systems.contains(n.system_id)) s._nodes[n.id] = n;
-		for (auto&& e : snap.edges)
-			if (s._nodes.contains(e.child) && s._nodes.contains(e.parent)) s._edges.push_back(e);
-		for (auto&& c : snap.collections)
-			if (!c.id.empty() && s._systems.contains(c.system_id)) s._collections[c.id] = c;
-		s._active = snap.active;
-		if (s._systems.empty()) {
-			s.create_system("默认系统", true);
-		} else if (!s._systems.contains(s._active)) {
-			s._active.clear();
-			for (auto&& [id, sys] : s._systems)
-				if (!sys.archived) {
-					s._active = id;
-					break;
-				}
-			if (s._active.empty()) s._active = s._systems.begin()->first;
+		for (auto&& n : snap.items)
+			if (!n.id.empty()) s._items[n.id] = n;
+		for (auto&& e : snap.edges) {
+			if (!s._systems.contains(e.system_id) || !s._items.contains(e.child)) continue;
+			auto const p = s._items.find(e.parent);
+			if (p == s._items.end() || !p->second.is_tag()) continue;
+			s._edges.push_back(e);
 		}
+		s._active = snap.active;
+		s._base = snap.base;
+		if (s._systems.empty()) s.create_system("默认系统", true);
+		// 过滤器：丢掉没 id / 重名 id 的；成员里指向已删条目的剪掉（顺序保持）
+		for (auto&& f0 : snap.lenses) {
+			if (f0.id.empty() || s.find_lens(f0.id)) continue;
+			auto f = f0;
+			::std::erase_if(f.members, [&](auto&& m) { return !s._items.contains(m); });
+			f.members.erase(::std::ranges::unique(f.members).begin(), f.members.end());
+			if (f.name.empty()) f.name = "过滤器";
+			s._lenses.push_back(::std::move(f));
+		}
+		s.ensure_active_valid();
+		s.ensure_base_valid();
 		return s;
 	}
 
 	// -- internals ("_" prefix = private by convention) ---------------------------
 
 	::std::flat_map<::std::string, system> _systems;
-	::std::flat_map<::std::string, node> _nodes;
+	::std::flat_map<::std::string, item> _items;
 	::std::vector<edge> _edges;
-	::std::flat_map<::std::string, collection> _collections;
-	::std::string _active;
+	::std::string _active;   // 选中的过滤器 id（可空 = 无）
+	::std::string _base;     // 全局关系挂在哪个 system 下
+	::std::vector<lens> _lenses;   // 过滤器，按顺序
+
+	auto lens_mut(::std::string_view const id) -> lens* {
+		auto const it = ::std::ranges::find(_lenses, id, &lens::id);
+		if (it == _lenses.end()) throw tag_error("这个过滤器不存在");
+		return &*it;
+	}
 
 	auto fresh_id() const -> ::std::string
-	    post(r : !_nodes.contains(r) && !_systems.contains(r) && !_collections.contains(r)) {
+	    post(r : !_items.contains(r) && !_systems.contains(r)) {
 		static ::std::mt19937_64 rng([] {
 			::std::random_device rd;
 			auto seed = (static_cast<::std::uint64_t>(rd()) << 32) ^ rd();
@@ -823,28 +769,19 @@ struct store {
 				ch = hex[v & 15];
 				v >>= 4;
 			}
-			if (!_nodes.contains(id) && !_systems.contains(id) && !_collections.contains(id))
-				return id;
+			if (!_items.contains(id) && !_systems.contains(id)) return id;
 		}
 	}
 
-	auto alias_parent_of(::std::string_view const id) const -> ::std::optional<::std::string> {
-		for (auto&& e : _edges)
-			if (e.kind == edge_kind::as && e.child == id) return e.parent;
-		return ::std::nullopt;
-	}
-
-	// alias-collapsed is-graph: canon(child) -> {canon(parent), ...}
-	auto projected_is(::std::string_view const sys, query_options const opt) const
+	// is-graph of one system: child -> {parents}
+	auto adjacency(::std::string_view const sys, query_options const opt) const
 	    -> ::std::map<::std::string, ::std::set<::std::string>> {
 		::std::map<::std::string, ::std::set<::std::string>> adj;
 		for (auto&& e : _edges) {
-			if (e.system_id != sys || e.kind != edge_kind::is) continue;
+			if (e.system_id != sys) continue;
 			if (opt.asserted_only && !is_asserted(e.source)) continue;
 			if (e.confidence < opt.min_confidence) continue;
-			auto c = canonical(e.child);
-			auto p = canonical(e.parent);
-			if (c != p) adj[::std::move(c)].insert(::std::move(p));
+			adj[e.child].insert(e.parent);
 		}
 		return adj;
 	}
@@ -869,10 +806,10 @@ struct store {
 		return out;
 	}
 
-	// DFS three-color cycle finder on the projected graph; returns one cycle
-	// path (first node repeated at the end) or empty if acyclic
-	auto find_is_cycle(::std::string_view const sys) const -> ::std::vector<::std::string> {
-		auto const adj = projected_is(sys, {});
+	// DFS three-color cycle finder; returns one cycle path (first node
+	// repeated at the end) or empty if acyclic
+	auto find_cycle(::std::string_view const sys) const -> ::std::vector<::std::string> {
+		auto const adj = adjacency(sys, {});
 		::std::map<::std::string, int> state;  // 0 new, 1 on stack, 2 done
 		::std::vector<::std::string> path, cyc;
 		::std::function<bool(::std::string const&)> dfs = [&](auto&& u) -> bool {
@@ -902,35 +839,32 @@ struct store {
 		return {};
 	}
 
+	// active 是「选中的过滤器 id」，允许为空（=「无」看全部）。过滤器没了就清空。
 	void ensure_active_valid() {
-		if (auto const act = find_system(_active); act && !act->archived) return;
-		_active.clear();
-		for (auto&& [id, sys] : _systems)
-			if (!sys.archived) {
-				_active = id;
-				return;
-			}
-		create_system("默认系统", true);
+		if (_active.empty()) return;
+		if (!find_lens(_active)) _active.clear();
+	}
+
+	// 全局那套关系总得挂在某个存在的 system 下。base 没了（透镜被删）就换一个，
+	// 并把边一起搬过去——**关系是全局的，不该跟着某块透镜陪葬**。
+	void ensure_base_valid() {
+		if (_systems.empty()) create_system("默认系统", false);
+		if (_systems.contains(_base)) return;
+		auto const old = _base;
+		_base = _systems.begin()->first;
+		for (auto&& e : _edges) e.system_id = _base;
+		(void)old;
 	}
 
 	void sort_by_label(::std::vector<::std::string>& ids) const {
 		::std::ranges::sort(ids, [&](auto&& a, auto&& b) {
-			auto const na = find_node(a);
-			auto const nb = find_node(b);
+			auto const na = find_item(a);
+			auto const nb = find_item(b);
 			auto const& la = na ? na->label : a;
 			auto const& lb = nb ? nb->label : b;
 			if (la != lb) return la < lb;
 			return a < b;
 		});
-	}
-
-	template <typename Map, typename Pred>
-	void erase_if_map(Map& m, Pred&& pred) {
-		// flat_map lacks std::erase_if support in this libstdc++; rebuild instead
-		Map kept;
-		for (auto&& [k, v] : m)
-			if (!pred(v)) kept[k] = v;
-		m = ::std::move(kept);
 	}
 };
 

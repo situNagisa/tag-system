@@ -6,8 +6,15 @@ taglens_tasks.json
 taglens_tasks.json.tmp
 taglens_config.json
 taglens_config.json.tmp
+taglens_shell.json
+taglens_shell.log
+.webview2/
 start_err.txt
 start_bg.log
+.debug/
+.debug2/
+assets/
+*.v1.bak
 *.o
 *.obj
 compile_commands.json

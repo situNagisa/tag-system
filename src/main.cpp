@@ -1,16 +1,20 @@
-// taglens server: tag store + task aggregation + static web UI over localhost.
+// taglens v2 server: global item pool + tag edges + static web UI over
+// localhost.
 //
-// Threading model: one accept loop (http.cpp) + one background sync thread.
-// `mu` guards store / tasks / config / sync statuses. The slow half of a sync
-// (subprocess fetches) runs WITHOUT the lock; only the merge takes it.
-#include <atomic>
+// Threading model: one accept loop (http.cpp), one thread per connection.
+// `mu` guards the store. The only slow op (lark.fetch — subprocesses) is
+// special-cased to run WITHOUT the lock and mutates nothing; everything else
+// is a short critical section.
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <direct.h>
 #include <fstream>
 #include <iterator>
 #include <mutex>
 #include <print>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -19,11 +23,15 @@
 
 #include "http.hpp"
 #include "json.hpp"
+#include "migrate.hpp"
+#include "proc.hpp"
 #include "sync.hpp"
-#include "tasks.hpp"
+#include "app_error.hpp"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+
+#include <shellapi.h>
 
 namespace tl = ::taglens;
 
@@ -75,88 +83,129 @@ auto mime_of(::std::string const& p) -> ::std::string {
 	if (ends(".json")) return "application/json; charset=utf-8";
 	if (ends(".svg")) return "image/svg+xml";
 	if (ends(".png")) return "image/png";
+	if (ends(".jpg") || ends(".jpeg")) return "image/jpeg";
+	if (ends(".gif")) return "image/gif";
+	if (ends(".webp")) return "image/webp";
 	if (ends(".ico")) return "image/x-icon";
 	return "application/octet-stream";
+}
+
+auto widen(::std::string const& s) -> ::std::wstring {
+	if (s.empty()) return {};
+	auto const n =
+	    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+	::std::wstring w(static_cast<::std::size_t>(n), L'\0');
+	MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+	return w;
+}
+
+// 飞书客户端的 exe：先按注册的 feishu:// 协议处理程序找（最准，跟着安装位置走），
+// 找不到再退到默认安装路径。给 lark.restartclient 用。
+auto lark_client_exe() -> ::std::string {
+	auto const from_reg = [](HKEY root, wchar_t const* sub) -> ::std::string {
+		wchar_t buf[1024];
+		DWORD n = sizeof buf;
+		if (RegGetValueW(root, sub, nullptr, RRF_RT_REG_SZ, nullptr, buf, &n) != ERROR_SUCCESS)
+			return {};
+		::std::wstring s(buf);
+		// 形如 "C:\...\Feishu.exe" -- --open-url="%1"：取第一个引号对里的路径
+		auto const a = s.find(L'"');
+		if (a == s.npos) return {};
+		auto const b = s.find(L'"', a + 1);
+		if (b == s.npos) return {};
+		auto const w = s.substr(a + 1, b - a - 1);
+		::std::string out(static_cast<::std::size_t>(WideCharToMultiByte(
+		                      CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr)),
+		                  '\0');
+		WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), out.data(), (int)out.size(),
+		                    nullptr, nullptr);
+		return out;
+	};
+	for (auto&& [root, sub] :
+	     {::std::pair{HKEY_CURRENT_USER, L"Software\\Classes\\feishu\\shell\\open\\command"},
+	      ::std::pair{HKEY_CLASSES_ROOT, L"feishu\\shell\\open\\command"},
+	      ::std::pair{HKEY_CURRENT_USER, L"Software\\Classes\\lark\\shell\\open\\command"}})
+		if (auto p = from_reg(root, sub); !p.empty() && file_exists(p)) return p;
+	if (auto const* la = ::std::getenv("LOCALAPPDATA"); la && *la) {
+		auto const p = ::std::string(la) + "\\Feishu\\app\\Feishu.exe";
+		if (file_exists(p)) return p;
+	}
+	return {};
 }
 
 // ---------------------------------------------------------------- app state
 
 struct server_state {
 	tl::store store;
-	app::task_store tasks;
-	app::app_config config;
-	::std::vector<app::source_status> statuses;
 	::std::mutex mu;
-	::std::atomic<bool> syncing{false};
-	::std::string db_path, tasks_path, config_path;
+	::std::string db_path, assets_dir;
 
 	void save_store() {
 		write_file_atomic(db_path, tj::to_value(store.to_snapshot()).dump());
 	}
-	void save_tasks() { tasks.save(tasks_path); }
-	void save_config() { write_file_atomic(config_path, tj::to_value(config).dump()); }
 };
 
 // ---------------------------------------------------------------- state json
 
 auto state_json(server_state& st) -> tj::value {
 	auto out = tj::value::obj();
+	out.set("version", 2);
 
-	auto sys = tj::value::arr();
-	for (auto&& s : st.store.systems()) {
-		auto v = tj::value::obj();
-		v.set("id", s.id).set("name", s.name).set("archived", s.archived)
-		    .set("active", s.id == st.store.active());
-		sys.push(::std::move(v));
-	}
-	out.set("systems", ::std::move(sys));
-	out.set("active", st.store.active());
-
+	// v6：active = 选中的**过滤器 id**（可空 = 「无」，看全部）；过滤器是一组
+	// 挑进来的条目，范围怎么算在前端（见 app.js 的 scopeOf）。
+	// 标签关系是全局唯一的一套，永远读 base，不跟着 active 变。
 	auto const act = st.store.active();
-	auto eff = st.store.effective_all(act);
-	auto nodes = tj::value::arr();
-	for (auto&& n : st.store.nodes_of(act)) {
+	auto const base = st.store.base();
+	out.set("active", act);
+	out.set("base", base);
+
+	auto lens = tj::value::arr();
+	for (auto&& f : st.store.lenses()) {
+		auto o = tj::value::obj();
+		o.set("id", f.id).set("name", f.name).set("created", f.created);
+		auto mem = tj::value::arr();
+		for (auto&& m : f.members) mem.push(m);
+		o.set("members", ::std::move(mem));
+		lens.push(::std::move(o));
+	}
+	out.set("lenses", ::std::move(lens));
+
+	// direct tag parents per item（全局那一套关系）
+	::std::map<::std::string, ::std::vector<::std::string>> direct;
+	auto const act_edges = st.store.edges_of(base);
+	for (auto&& e : act_edges) direct[e.child].push_back(e.parent);
+
+	auto eff = st.store.effective_all(base);
+	auto items = tj::value::arr();
+	for (auto&& n : st.store.items()) {
 		auto v = tj::value::obj();
-		v.set("id", n.id).set("label", n.label).set("ref", n.ref)
-		    .set("canonical", st.store.canonical(n.id));
+		v.set("id", n.id).set("label", n.label).set("ref", n.ref).set("kind", n.kind)
+		    .set("note", n.note).set("ext", n.ext).set("created", n.created)
+		    .set("meta", tj::to_value(n.meta));
+		auto tg = tj::value::arr();
+		if (auto const it = direct.find(n.id); it != direct.end())
+			for (auto&& p : it->second) tg.push(p);
+		v.set("tags", ::std::move(tg));
 		auto ef = tj::value::arr();
 		for (auto&& t : eff[n.id]) ef.push(t);
 		v.set("effective", ::std::move(ef));
-		nodes.push(::std::move(v));
+		items.push(::std::move(v));
 	}
-	out.set("nodes", ::std::move(nodes));
+	out.set("items", ::std::move(items));
 
 	auto edges = tj::value::arr();
-	for (auto&& e : st.store.edges_of(act)) {
+	for (auto&& e : act_edges) {
 		auto v = tj::value::obj();
 		v.set("child", e.child).set("parent", e.parent)
-		    .set("kind", tl::kind_name(e.kind)).set("source", e.source)
-		    .set("confidence", e.confidence);
+		    .set("source", e.source).set("confidence", e.confidence);
 		edges.push(::std::move(v));
 	}
 	out.set("edges", ::std::move(edges));
 
-	auto cols = tj::value::arr();
-	for (auto&& c : st.store.collections_of(act)) {
-		auto v = tj::value::obj();
-		v.set("id", c.id).set("name", c.name).set("query", c.query);
-		auto p = tj::value::obj();
-		for (auto&& [nid, action] : c.patch) p.set(nid, action);
-		v.set("patch", ::std::move(p));
-		cols.push(::std::move(v));
-	}
-	out.set("collections", ::std::move(cols));
-
-	out.set("tasks", tj::to_value(st.tasks._tasks));
-	auto sync = tj::value::obj();
-	sync.set("syncing", st.syncing.load());
-	sync.set("sources", tj::to_value(st.statuses));
-	out.set("sync", ::std::move(sync));
-	out.set("config", tj::to_value(st.config));
 	return out;
 }
 
-// ---------------------------------------------------------------- sync
+// ---------------------------------------------------------------- log
 
 auto log_line(::std::string_view const msg) -> void {
 	auto const t = ::std::chrono::system_clock::now();
@@ -165,51 +214,10 @@ auto log_line(::std::string_view const msg) -> void {
 	::std::fflush(stderr);
 }
 
-auto do_sync(server_state& st) -> tj::value {
-	auto res = tj::value::obj();
-	if (st.syncing.exchange(true)) {
-		res.set("ok", false).set("error", "同步已在进行中");
-		return res;
-	}
-	log_line("sync: start");
-	auto const t0 = ::std::chrono::steady_clock::now();
-	app::app_config cfg_copy;
-	{
-		::std::lock_guard lk(st.mu);
-		cfg_copy = st.config;
-	}
-	auto out = app::fetch_all(cfg_copy);  // slow: subprocesses, NO lock held
-	{
-		::std::lock_guard lk(st.mu);
-		for (auto&& [src, fresh] : out.by_source) st.tasks.upsert_synced(src, fresh);
-		st.tasks.prune_systems(st.store);
-		for (auto&& ns : out.statuses) {
-			::std::erase_if(st.statuses, [&](auto&& s) { return s.source == ns.source; });
-			st.statuses.push_back(ns);
-		}
-		try {
-			st.save_tasks();
-		} catch (::std::exception const& e) {
-			::std::println(stderr, "WARN: 任务落盘失败: {}", e.what());
-		}
-	}
-	st.syncing = false;
-	auto const secs = ::std::chrono::duration_cast<::std::chrono::seconds>(
-	                      ::std::chrono::steady_clock::now() - t0)
-	                      .count();
-	::std::string summary;
-	for (auto&& s : out.statuses)
-		summary += ::std::format(" {}:{}", s.source, s.ok ? "ok" : s.error);
-	log_line(::std::format("sync: done in {}s —{}", secs, summary));
-	res.set("ok", true).set("sources", tj::to_value(out.statuses));
-	return res;
-}
-
 // ---------------------------------------------------------------- dispatch
 
 struct op_effects {
 	bool store_mutated = false;
-	bool tasks_mutated = false;
 };
 
 auto dispatch(server_state& st, tj::value const& rq, op_effects& fx) -> tj::value {
@@ -217,7 +225,6 @@ auto dispatch(server_state& st, tj::value const& rq, op_effects& fx) -> tj::valu
 	auto res = tj::value::obj();
 	res.set("ok", true);
 	auto& s = st.store;
-	auto& ts = st.tasks;
 	fx.store_mutated = true;  // most ops mutate the tag store; exceptions clear it
 
 	auto const qopt = [&] {
@@ -225,112 +232,168 @@ auto dispatch(server_state& st, tj::value const& rq, op_effects& fx) -> tj::valu
 		                         .min_confidence = rq.num("minConfidence", 0)};
 	};
 
-	if (op == "system.create") {
-		res.set("id", s.create_system(rq.str("name"), rq.boolean("activate", true)).id);
-	} else if (op == "system.fork") {
-		res.set("id", s.fork_system(rq.str("id"), rq.str("name")).id);
-	} else if (op == "system.archive") {
-		s.set_archived(rq.str("id"), rq.boolean("archived", true));
-	} else if (op == "system.delete") {
-		s.delete_system(rq.str("id"));
-		ts.prune_systems(s);
-		fx.tasks_mutated = true;
-	} else if (op == "system.activate") {
-		s.set_active(rq.str("id"));
-	} else if (op == "node.add") {
-		res.set("id", s.add_node(s.active(), rq.str("label"), rq.str("ref")).id);
-	} else if (op == "node.rename") {
-		s.rename_node(rq.str("id"), rq.str("label"));
-	} else if (op == "node.delete") {
-		s.delete_node(rq.str("id"));
+	auto const meta_of = [](tj::value const& v) {
+		return tj::from_value<::std::map<::std::string, ::std::string>>(v.get("meta"));
+	};
+
+	if (op == "item.add") {
+		res.set("id", s.add_item(rq.str("label"), rq.str("ref"), rq.str("kind"),
+		                         rq.str("note"), "", meta_of(rq))
+		                  .id);
+	} else if (op == "item.addmany") {
+		// upsert by ext: re-importing the same 飞书 thing refreshes it in place
+		int added = 0, updated = 0;
+		auto ids = tj::value::arr();
+		for (auto&& e : rq.get("items").items()) {
+			auto const ext = e.str("ext");
+			if (auto const ex = s.find_by_ext(ext)) {
+				s.rename_item(ex->id, e.str("label"));
+				s.update_item(ex->id, e.str("ref"), e.str("kind", ex->kind), ex->note);
+				s.set_meta(ex->id, meta_of(e));
+				ids.push(ex->id);
+				updated++;
+			} else {
+				ids.push(s.add_item(e.str("label"), e.str("ref"), e.str("kind"),
+				                    e.str("note"), ext, meta_of(e))
+				             .id);
+				added++;
+			}
+		}
+		res.set("added", added).set("updated", updated).set("ids", ::std::move(ids));
+	} else if (op == "item.rename") {
+		s.rename_item(rq.str("id"), rq.str("label"));
+	} else if (op == "item.update") {
+		s.update_item(rq.str("id"), rq.str("ref"), rq.str("kind"), rq.str("note"));
+	} else if (op == "item.setmeta") {
+		// **合并**语义，不是整块替换：只动请求里给到的 key，空值 = 删除该 key。
+		// 整块替换会把飞书条目的 chatId/sender 之类连坐清掉（拖拽排序只写 ord）。
+		auto const cur = s.find_item(rq.str("id"));
+		if (!cur) throw app::app_error("条目不存在");
+		auto merged = cur->meta;
+		for (auto&& [k, v] : meta_of(rq)) {
+			if (v.empty()) merged.erase(k);
+			else merged[k] = v;
+		}
+		s.set_meta(rq.str("id"), ::std::move(merged));
+	} else if (op == "item.delete") {
+		int n = 0;
+		for (auto&& v : rq.get("ids").items())
+			if (v.is_str()) {
+				s.delete_item(v.as_str());
+				n++;
+			}
+		if (!n) throw app::app_error("没有要删除的条目");
+		res.set("deleted", n);
+	} else if (op == "item.open") {
+		// localhost personal tool: open the ref with the OS default handler
+		fx.store_mutated = false;
+		auto const it = s.find_item(rq.str("id"));
+		if (!it) throw app::app_error("条目不存在");
+		if (it->ref.empty()) throw app::app_error("这个条目没有可打开的路径或链接");
+		// 注：曾试过把 applink 换成 feishu:// 直拉客户端——本机私有化飞书对
+		// 二次启动的 --open-url 一律静默吞掉（feishu://、lark://、租户域、
+		// 直接命令行四种形态实测全部无效，2026-08-06），所以老老实实走浏览器；
+		// 设备验证页里的客户端拉起由壳的外部协议转发兜底（shell.cpp）。
+		auto const r = ShellExecuteW(nullptr, L"open", widen(it->ref).c_str(), nullptr,
+		                             nullptr, SW_SHOWNORMAL);
+		if (reinterpret_cast<::std::intptr_t>(r) <= 32)
+			throw app::app_error("系统无法打开: " + it->ref);
+	} else if (op == "tag.apply") {
+		// batch: tag every selected item with one label. Only tag-kind items
+		// resolve — a same-named file can never be picked up as a label.
+		auto const label = tl::detail::trim(rq.str("label"));
+		if (label.empty()) throw app::app_error("标签名不能为空");
+		auto const source = rq.str("source", "human");
+		auto const conf = rq.num("confidence", 1);
+		auto const act = s.base();   // v4: 关系全局唯一，永远挂 base，不看选中的透镜
+		auto const tid = s.ensure_tag(label).id;
+		int applied = 0;
+		auto errors = tj::value::arr();
+		auto replaced = tj::value::arr();   // 被更具体标签取代掉的上级标签名
+		for (auto&& v : rq.get("items").items()) {
+			if (!v.is_str()) continue;
+			auto const id = v.as_str();
+			if (id == tid) continue;  // tagging the tag with itself is a no-op
+			bool dup = false;
+			for (auto&& e : s.edges_of(act))
+				if (e.child == id && e.parent == tid) dup = true;
+			if (dup) continue;
+			try {
+				// v6：打上更具体的标签会**顺手取代**已有的上级标签，返回换掉了谁
+				for (auto&& gone : s.add_edge(act, id, tid, source, conf)) {
+					auto const g = s.find_item(gone);
+					replaced.push(g ? g->label : gone);
+				}
+				applied++;
+			} catch (tl::tag_error const& e) {
+				errors.push(e.what());
+			}
+		}
+		res.set("id", tid).set("applied", applied).set("errors", ::std::move(errors))
+		    .set("replaced", ::std::move(replaced));
 	} else if (op == "edge.add") {
-		s.add_edge(rq.str("child"), rq.str("parent"), tl::kind_from_name(rq.str("kind", "is")),
+		s.add_edge(s.base(), rq.str("child"), rq.str("parent"),
 		           rq.str("source", "human"), rq.num("confidence", 1));
 	} else if (op == "edge.del") {
-		s.remove_edge(rq.str("child"), rq.str("parent"),
-		              tl::kind_from_name(rq.str("kind", "is")));
-	} else if (op == "tag.apply") {
-		auto const item = s.find_node(rq.str("item"));
-		if (!item) throw tl::tag_error("节点不存在");
-		auto const label = rq.str("label");
-		auto const t = s.find_by_label(s.active(), label, true);
-		auto const tid = t ? t->id : s.add_node(s.active(), label).id;
-		s.add_edge(item->id, tid, tl::kind_from_name(rq.str("kind", "is")),
-		           rq.str("source", "human"), rq.num("confidence", 1));
-		res.set("id", tid);
+		s.remove_edge(s.base(), rq.str("child"), rq.str("parent"));
 	} else if (op == "query") {
 		fx.store_mutated = false;
 		auto ids = tj::value::arr();
-		for (auto&& id : s.query(s.active(), rq.str("expr"), qopt())) ids.push(id);
+		for (auto&& id : s.query(s.base(), rq.str("expr"), qopt())) ids.push(id);
 		res.set("ids", ::std::move(ids));
-	} else if (op == "col.create") {
-		res.set("id", s.create_collection(s.active(), rq.str("name"), rq.str("query")).id);
-	} else if (op == "col.setquery") {
-		s.set_collection_query(rq.str("id"), rq.str("query"));
-	} else if (op == "col.patch") {
-		s.patch_collection(rq.str("id"), rq.str("node"), static_cast<int>(rq.num("action", 0)));
-	} else if (op == "col.delete") {
-		s.delete_collection(rq.str("id"));
-	} else if (op == "col.materialize") {
-		fx.store_mutated = false;
-		auto ids = tj::value::arr();
-		for (auto&& id : s.materialize(rq.str("id"), qopt())) ids.push(id);
-		res.set("ids", ::std::move(ids));
-	} else if (op == "promote") {
-		::std::vector<::std::string> ids;
-		for (auto&& v : rq.get("nodeIds").items())
-			if (v.is_str()) ids.push_back(v.as_str());
-		auto const n = s.promote(rq.str("src", s.active()), ids, rq.str("dst"),
-		                         {.include_closure = rq.boolean("includeClosure", true),
-		                          .include_inferred = rq.boolean("includeInferred", false)});
-		res.set("copied", n);
-	} else if (op == "task.add") {
-		fx.store_mutated = false;
-		fx.tasks_mutated = true;
-		res.set("id", ts.add_manual(rq.str("title"), rq.str("url")).id);
-	} else if (op == "task.done") {
-		fx.store_mutated = false;
-		fx.tasks_mutated = true;
-		ts.set_done(rq.str("id"), rq.boolean("done", true));
-	} else if (op == "task.hide") {
-		fx.store_mutated = false;
-		fx.tasks_mutated = true;
-		ts.set_hidden(rq.str("id"), rq.boolean("hidden", true));
-	} else if (op == "task.delete") {
-		fx.store_mutated = false;
-		fx.tasks_mutated = true;
-		ts.remove(rq.str("id"));
-	} else if (op == "task.newsystem") {
-		auto const* t = ts.find(rq.str("id"));
-		if (!t) throw app::app_error("任务不存在");
-		auto name = rq.str("name");
-		if (name.empty()) name = t->title;
-		auto const sys = s.create_system(name, true);
-		auto const seed = s.add_node(sys.id, t->title, t->url);
-		ts.link_system(t->id, sys.id);
-		fx.tasks_mutated = true;
-		res.set("system", sys.id).set("seed", seed.id);
-	} else if (op == "task.linksystem") {
-		fx.store_mutated = false;
-		fx.tasks_mutated = true;
-		if (!st.store.find_system(rq.str("system"))) throw app::app_error("系统不存在");
-		ts.link_system(rq.str("id"), rq.str("system"));
-	} else if (op == "task.unlinksystem") {
-		fx.store_mutated = false;
-		fx.tasks_mutated = true;
-		ts.unlink_system(rq.str("id"), rq.str("system"));
-	} else if (op == "config.get") {
-		fx.store_mutated = false;
-		res.set("config", tj::to_value(st.config));
-	} else if (op == "config.set") {
-		fx.store_mutated = false;
-		st.config = tj::from_value<app::app_config>(rq.get("config"));
-		if (st.config.sync_minutes < 1) st.config.sync_minutes = 1;
-		st.save_config();
+	// -- 过滤器（v6）。system.* 早已退役；透镜现在是"一组挑进来的项"。
+	} else if (op == "lens.add") {
+		// 新建过滤器，可以顺带带上初始成员
+		auto const f = s.add_lens(rq.str("name"));
+		int n = 0;
+		for (auto&& v : rq.get("items").items())
+			if (v.is_str()) {
+				s.lens_add(f.id, v.as_str());
+				n++;
+			}
+		res.set("id", f.id).set("added", n);
+	} else if (op == "lens.rename") {
+		s.rename_lens(rq.str("id"), rq.str("name"));
+	} else if (op == "lens.del") {
+		s.delete_lens(rq.str("id"));
+	} else if (op == "lens.additem") {
+		int n = 0;
+		for (auto&& v : rq.get("items").items())
+			if (v.is_str()) {
+				s.lens_add(rq.str("id"), v.as_str());
+				n++;
+			}
+		if (!n) throw app::app_error("没有要加进过滤器的项");
+		res.set("added", n);
+	} else if (op == "lens.delitem") {
+		for (auto&& v : rq.get("items").items())
+			if (v.is_str()) s.lens_del(rq.str("id"), v.as_str());
+	} else if (op == "lens.move") {
+		s.move_lens(rq.str("id"), rq.str("before"));
+	} else if (op == "lens.activate") {
+		s.set_active(rq.str("id"));           // 空 = 「无」，看全部
 	} else {
 		throw app::app_error("未知操作: " + op);
 	}
 	return res;
+}
+
+// ---------------------------------------------------------------- assets
+
+auto fresh_asset_name(::std::string const& content_type) -> ::std::string {
+	static ::std::mt19937_64 rng([] {
+		::std::random_device rd;
+		return (static_cast<::std::uint64_t>(rd()) << 32) ^ rd();
+	}());
+	char const* ext = "bin";
+	if (content_type.starts_with("image/png")) ext = "png";
+	else if (content_type.starts_with("image/jpeg")) ext = "jpg";
+	else if (content_type.starts_with("image/gif")) ext = "gif";
+	else if (content_type.starts_with("image/webp")) ext = "webp";
+	auto const t = ::std::chrono::duration_cast<::std::chrono::seconds>(
+	                   ::std::chrono::system_clock::now().time_since_epoch())
+	                   .count();
+	return ::std::format("paste-{}-{:04x}.{}", t, rng() & 0xffff, ext);
 }
 
 }  // namespace
@@ -342,18 +405,17 @@ int main(int argc, char** argv) {
 	int port = 8787;
 	server_state st;
 	st.db_path = "taglens_data.json";
-	st.tasks_path = "taglens_tasks.json";
-	st.config_path = "taglens_config.json";
 	::std::string web;
 	for (int i = 1; i < argc; i++) {
 		::std::string const a = argv[i];
 		auto const next = [&]() -> ::std::string { return i + 1 < argc ? argv[++i] : ""; };
 		if (a == "--port") port = ::std::atoi(next().c_str());
 		else if (a == "--db") st.db_path = next();
-		else if (a == "--tasks") st.tasks_path = next();
-		else if (a == "--config") st.config_path = next();
+		else if (a == "--tasks") next();  // v2.13 flag, accepted and ignored
+		else if (a == "--config") next();  // v1 flag, accepted and ignored
 		else if (a == "--web") web = next();
 	}
+	st.assets_dir = dir_of(st.db_path) + "/assets";
 
 	auto const exe_dir = dir_of(argv[0]);
 	::std::string web_root;
@@ -363,51 +425,80 @@ int main(int argc, char** argv) {
 			break;
 		}
 
-	// load stores; a present-but-unparsable file is FATAL (never overwrite it)
+	// load the tag store; a present-but-unparsable file is FATAL (never
+	// overwrite it). A v1 file is backed up, then migrated in place.
 	try {
 		bool ok = false;
 		auto const data = read_file(st.db_path, ok);
-		st.store = ok ? tl::store::restore(tj::from_value<tl::snapshot>(tj::value::parse(data)))
-		              : tl::store::restore({});
+		if (!ok) {
+			st.store = tl::store::restore({});
+		} else {
+			auto v = tj::value::parse(data);
+			if (app::looks_like_v1_data(v)) {
+				auto const bak = st.db_path + ".v1.bak";
+				if (!file_exists(bak)) write_file_atomic(bak, data);
+				auto const m = app::migrate_v1_data(v);
+				st.store = tl::store::restore(m.snap);
+				log_line(::std::format(
+				    "v1 数据已迁移: {} 个条目 (合并 {}), {} 条边; 丢弃 collection {} 个; 原文件备份于 {}",
+				    m.snap.items.size(), m.merged_items, m.snap.edges.size(),
+				    m.dropped_collections, bak));
+			} else {
+				// v2 -> v2.1: drop alias edges; re-point edges whose parent is a
+				// content item at an auto-created tag with the same label
+				auto const stripped = app::strip_as_edges(v);
+				// v5 -> v6：`lenses` 的元素类型从"标签 id 字符串"变成对象，
+				// **必须在 from_value 之前**在 JSON 层转（反射撞上字符串会直接吃掉）
+				auto const filters = app::migrate_lens_filters(v);
+				auto snap = tj::from_value<tl::snapshot>(v);
+				auto const fixed = app::enforce_tag_parents(snap);
+				if (stripped || fixed)
+					log_line(::std::format(
+					    "v2.1 语义修复: 丢弃别名边 {} 条; {} 条边的父节点改挂到同名标签",
+					    stripped, fixed));
+				// v3 -> v4: 所有透镜的边合并成全局唯一一套
+				// v4 -> v5: 透镜不再是独立实体，直接就是标签 —— 旧的透镜记录
+				//           全部退役（用户明确要求「删掉现在所有的透镜」），
+				//           只留一个 system 给边当挂靠点。
+				auto const was = snap.version;
+				auto const m = app::merge_edge_systems(snap);
+				if (was < 5) {
+					auto const bak = ::std::format("{}.v{}.bak", st.db_path, was);
+					if (!file_exists(bak)) write_file_atomic(bak, data);
+					auto const dropped = app::retire_lens_systems(snap);
+					log_line(::std::format(
+					    "v5 迁移: 关系合并到「{}」下（搬 {} 条, 去重 {} 条, 成环丢弃 {} 条）; "
+					    "退役旧透镜 {} 块; 备份于 {}",
+					    snap.base, m.merged, m.dropped, m.cyclic, dropped, bak));
+				}
+				// v6：透镜 = 过滤器；顺手把历史上「父子标签同时挂着」的冗余边清掉
+				auto const pruned = app::prune_redundant_edges(snap);
+				if (was < 6) {
+					auto const bak = ::std::format("{}.v{}.bak", st.db_path, was);
+					if (!file_exists(bak)) write_file_atomic(bak, data);
+					log_line(::std::format(
+					    "v6 迁移: {} 块旧透镜转成同名过滤器（成员=原来那个标签）; "
+					    "清掉父子冗余的标签边 {} 条; 备份于 {}",
+					    filters, pruned, bak));
+				} else if (pruned) {
+					log_line(::std::format("清掉父子冗余的标签边 {} 条", pruned));
+				}
+				snap.version = 6;
+				st.store = tl::store::restore(snap);
+			}
+		}
 	} catch (::std::exception const& e) {
 		::std::println(stderr, "FATAL: 数据文件 '{}' 存在但无法解析 ({})", st.db_path, e.what());
 		::std::println(stderr, "拒绝启动（首次变更会覆盖它）。");
 		return 1;
 	}
-	try {
-		st.tasks = app::task_store::load(st.tasks_path);
-	} catch (::std::exception const& e) {
-		::std::println(stderr, "FATAL: 任务文件 '{}' 存在但无法解析 ({})", st.tasks_path,
-		               e.what());
-		return 1;
-	}
-	try {
-		bool ok = false;
-		auto const data = read_file(st.config_path, ok);
-		if (ok) st.config = tj::from_value<app::app_config>(tj::value::parse(data));
-	} catch (::std::exception const& e) {
-		::std::println(stderr, "WARN: 配置文件解析失败，使用默认配置 ({})", e.what());
-	}
+
 	try {
 		st.save_store();  // verify writability up front, like refusing a bad db
 	} catch (::std::exception const& e) {
-		::std::println(stderr, "FATAL: 无法写入数据文件 '{}' ({})", st.db_path, e.what());
+		::std::println(stderr, "FATAL: 无法写入数据文件 ({})", e.what());
 		return 1;
 	}
-
-	// background sync: first pass shortly after startup, then every sync_minutes
-	::std::thread([&st] {
-		::std::this_thread::sleep_for(::std::chrono::seconds(3));
-		for (;;) {
-			(void)do_sync(st);
-			int minutes = 5;
-			{
-				::std::lock_guard lk(st.mu);
-				minutes = st.config.sync_minutes;
-			}
-			::std::this_thread::sleep_for(::std::chrono::minutes(minutes));
-		}
-	}).detach();
 
 	app::http_handler const h = [&](app::http_request const& rq) -> app::http_response {
 		app::http_response rs;
@@ -429,16 +520,132 @@ int main(int argc, char** argv) {
 			}
 			try {
 				auto const in = tj::value::parse(rq.body);
-				if (in.str("op") == "tasks.sync") {
-					// slow path: runs subprocesses, must NOT hold the lock
-					rs.body = do_sync(st).dump();
+				if (in.str("op") == "url.probe") {
+					// slow path: network probe, mutates nothing — no lock
+					auto const r = app::probe_url(in.str("url"));
+					auto out = tj::value::obj();
+					out.set("ok", true).set("reachable", r.ok).set("status", r.status)
+					    .set("embeddable", r.embeddable).set("reason", r.reason);
+					rs.body = out.dump();
+					return rs;
+				}
+				if (in.str("op") == "lark.fetch") {
+					// slow path: runs lark-cli, mutates nothing — no lock
+					auto const r = app::fetch_lark(in.str("what"), in.str("query"),
+					                               static_cast<int>(in.num("days", 7)));
+					auto out = tj::value::obj();
+					out.set("ok", r.ok);
+					if (!r.error.empty()) out.set("error", r.error);
+					auto cands = tj::value::arr();
+					for (auto&& c : r.candidates) cands.push(tj::to_value(c));
+					out.set("candidates", ::std::move(cands));
+					rs.body = out.dump();
+					return rs;
+				}
+				if (in.str("op") == "lark.chatmsgs") {
+					// slow path（小飞书面板）: runs lark-cli, mutates nothing — no lock
+					auto const r = app::fetch_chat_msgs(in.str("chat"), in.str("page_token"));
+					auto out = tj::value::obj();
+					out.set("ok", r.ok);
+					if (!r.error.empty()) out.set("error", r.error);
+					auto arr = tj::value::arr();
+					for (auto&& m : r.msgs) arr.push(tj::to_value(m));
+					out.set("msgs", ::std::move(arr));
+					out.set("page_token", r.page_token).set("has_more", r.has_more);
+					rs.body = out.dump();
+					return rs;
+				}
+				if (in.str("op") == "lark.chats") {
+					// slow path（小飞书面板会话列表，翻页/搜索）— no lock
+					auto const r = app::fetch_chats(in.str("query"), in.str("page_token"));
+					auto out = tj::value::obj();
+					out.set("ok", r.ok);
+					if (!r.error.empty()) out.set("error", r.error);
+					auto arr = tj::value::arr();
+					for (auto&& c : r.chats) arr.push(tj::to_value(c));
+					out.set("chats", ::std::move(arr));
+					out.set("page_token", r.page_token).set("has_more", r.has_more);
+					rs.body = out.dump();
+					return rs;
+				}
+				if (in.str("op") == "lark.resource") {
+					// slow path（消息里的图片/文件）: 下载到 assets/lark/。磁盘缓存命中
+					// 就一次网络都不打；不碰 store — no lock
+					auto const r = app::fetch_lark_resource(in.str("msg"), in.str("key"),
+					                                        in.str("type", "image"),
+					                                        st.assets_dir);
+					auto out = tj::value::obj();
+					out.set("ok", r.ok);
+					if (!r.error.empty()) out.set("error", r.error);
+					out.set("path", r.path).set("cached", r.cached);
+					rs.body = out.dump();
+					return rs;
+				}
+				if (in.str("op") == "lark.doc") {
+					// slow path（飞书文档正文，几秒）: 只读 API，不碰 store — no lock
+					auto const r = app::fetch_lark_doc(in.str("url"));
+					auto out = tj::value::obj();
+					out.set("ok", r.ok);
+					if (!r.error.empty()) out.set("error", r.error);
+					out.set("title", r.title).set("content", r.content)
+					    .set("docId", r.doc_id);
+					rs.body = out.dump();
+					return rs;
+				}
+				if (in.str("op") == "lark.send") {
+					// slow path（小飞书面板发消息）: mutates nothing local — no lock
+					auto const err = app::send_chat_msg(in.str("chat"), in.str("text"));
+					auto out = tj::value::obj();
+					out.set("ok", err.empty());
+					if (!err.empty()) out.set("error", err);
+					rs.body = out.dump();
+					return rs;
+				}
+				if (in.str("op") == "lark.restartclient") {
+					// 飞书客户端跑久了会**不再处理 `--open-url` 深链**（实测：连
+					// chat/open 这种无害链接都石沉大海），于是网页版的设备可信
+					// 授权永远等不到客户端响应。重启客户端就恢复——所以给界面一个
+					// 按钮，别让人对着一个"点了没反应"的授权页干等。见坑 AF。
+					auto out = tj::value::obj();
+					auto const exe = lark_client_exe();
+					if (exe.empty()) {
+						out.set("ok", false).set("error",
+						        "没找到飞书客户端（注册表里没有 feishu:// 处理程序，"
+						        "%LOCALAPPDATA%\\Feishu\\app\\Feishu.exe 也不在）");
+						rs.body = out.dump();
+						return rs;
+					}
+					auto const kill = app::run_capture("taskkill /F /IM Feishu.exe", 15000);
+					::std::this_thread::sleep_for(::std::chrono::milliseconds(2500));
+					auto const r = ShellExecuteW(nullptr, L"open", widen(exe).c_str(), nullptr,
+					                             nullptr, SW_SHOWNORMAL);
+					auto const started = reinterpret_cast<::std::intptr_t>(r) > 32;
+					out.set("ok", started).set("killed", kill.exit_code == 0)
+					    .set("exe", exe);
+					if (!started) out.set("error", "客户端拉不起来: " + exe);
+					log_line(::std::format("飞书客户端重启: kill rc={} start={}",
+					                       kill.exit_code, started));
+					rs.body = out.dump();
+					return rs;
+				}
+				if (in.str("op") == "sys.open") {
+					// 消息里的链接点击：交给系统默认浏览器（仅 http/https）
+					auto const url = in.str("url");
+					auto out = tj::value::obj();
+					if (!(url.starts_with("https://") || url.starts_with("http://"))) {
+						out.set("ok", false).set("error", "只支持 http(s) 链接");
+					} else {
+						auto const r = ShellExecuteW(nullptr, L"open", widen(url).c_str(),
+						                             nullptr, nullptr, SW_SHOWNORMAL);
+						out.set("ok", reinterpret_cast<::std::intptr_t>(r) > 32);
+					}
+					rs.body = out.dump();
 					return rs;
 				}
 				op_effects fx;
 				::std::lock_guard lk(st.mu);
 				auto const out = dispatch(st, in, fx);
 				if (fx.store_mutated) st.save_store();
-				if (fx.tasks_mutated) st.save_tasks();
 				rs.body = out.dump();
 			} catch (::std::exception const& e) {
 				log_line(::std::format("op error: {} — body: {}", e.what(),
@@ -449,10 +656,61 @@ int main(int argc, char** argv) {
 			}
 			return rs;
 		}
+		if (rq.path == "/api/asset") {
+			// clipboard image paste: raw bytes in, saved file path out
+			if (rq.method != "POST") {
+				rs.status = 405;
+				rs.body = R"({"ok":false,"error":"POST only"})";
+				return rs;
+			}
+			try {
+				if (rq.body.empty()) throw app::app_error("空的图片内容");
+				::std::string ct;
+				if (auto const it = rq.headers.find("content-type"); it != rq.headers.end())
+					ct = it->second;
+				_mkdir(st.assets_dir.c_str());  // idempotent
+				auto const name = fresh_asset_name(ct);
+				write_file_atomic(st.assets_dir + "/" + name, rq.body);
+				auto out = tj::value::obj();
+				out.set("ok", true).set("path", "assets/" + name).set("name", name);
+				rs.body = out.dump();
+			} catch (::std::exception const& e) {
+				auto out = tj::value::obj();
+				out.set("ok", false).set("error", e.what());
+				rs.body = out.dump();
+			}
+			return rs;
+		}
 		if (rq.method != "GET") {
 			rs.status = 405;
 			rs.content_type = "text/plain";
 			rs.body = "method not allowed";
+			return rs;
+		}
+		if (rq.path.starts_with("/assets/")) {
+			auto const rel = rq.path.substr(8);
+			// 允许**一层**子目录（飞书图片落在 assets/lark/ 下），其余照旧拒绝：
+			// 不许 ..、不许反斜杠、不许两层以上斜杠。
+			auto const slashes = static_cast<::std::size_t>(
+			    ::std::count(rel.begin(), rel.end(), '/'));
+			if (rel.find("..") != ::std::string::npos || slashes > 1 ||
+			    (slashes == 1 && !rel.starts_with("lark/")) ||
+			    rel.find('\\') != ::std::string::npos) {
+				rs.status = 404;
+				rs.content_type = "text/plain";
+				rs.body = "404";
+				return rs;
+			}
+			bool ok = false;
+			auto data = read_file(st.assets_dir + "/" + rel, ok);
+			if (!ok) {
+				rs.status = 404;
+				rs.content_type = "text/plain";
+				rs.body = "404";
+				return rs;
+			}
+			rs.content_type = mime_of(rel);
+			rs.body = ::std::move(data);
 			return rs;
 		}
 		auto const rel = rq.path == "/" ? ::std::string("/index.html") : rq.path;
@@ -478,12 +736,11 @@ int main(int argc, char** argv) {
 	};
 
 	auto const banner = [&] {
-		::std::println("taglens 任务管理器已启动。");
+		::std::println("taglens v2 已启动。");
 		::std::println("  浏览器打开:  http://127.0.0.1:{}", port);
-		::std::println("  db     = {}", st.db_path);
-		::std::println("  tasks  = {}", st.tasks_path);
-		::std::println("  config = {}", st.config_path);
-		::std::println("  web    = {}", web_root.empty() ? "<none>" : web_root);
+		::std::println("  池子+标签 = {}", st.db_path);
+		::std::println("  粘贴的图片 = {}", st.assets_dir);
+		::std::println("  web        = {}", web_root.empty() ? "<none>" : web_root);
 		::std::println("  (保持此窗口开启; Ctrl+C 退出)");
 		::std::fflush(stdout);
 	};

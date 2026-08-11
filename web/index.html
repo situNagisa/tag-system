@@ -2,228 +2,425 @@
 <html lang="zh">
 <head>
 <meta charset="utf-8">
-<title>taglens — 任务与标签</title>
+<title>taglens</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div id="bootWarn">
-  如果这个页面没有样式、按钮没反应：说明打开方式不对。请先启动服务器，
-  然后用浏览器访问 <b>http://127.0.0.1:8787</b>（直接双击 html 文件是不行的）。
+  如果这个页面没有样式、按钮没反应：说明打开方式不对。双击
+  <b>build\taglens_shell.exe</b>（会自动拉起服务），或手动起
+  taglens_server.exe 后访问 <b>http://127.0.0.1:8787</b>。
 </div>
 
-<header>
-  <div class="brand">tag<span>lens</span></div>
-  <button id="btnTbExpand" class="mini" hidden title="展开任务栏">任务 »</button>
-  <div class="sys-bar">
-    <label for="sysSelect">标签系统</label>
-    <select id="sysSelect" title="每套系统是一个独立的标签空间，互不影响"></select>
-    <button id="btnNewSys" type="button">新建</button>
-    <button id="btnManageSys" type="button" title="归档 / 恢复 / fork / 删除整套系统">管理…</button>
+<!-- 顶栏 = **窗口标题栏**（照 CC desktop，一栏到底）：
+     logo · 菜单 · 折叠侧栏 · 搜索 · 前进后退 …… 最小化 / 最大化 / 关闭。
+     系统那条 caption 由壳的 WM_NCCALCSIZE 吃掉了；空白处能拖窗口、双击最大化，
+     `.nodrag` 的元素会被上报给壳当"有控件的洞"，照常接收点击。 -->
+<header id="topbar">
+  <div class="brand nodrag" title="taglens"><span class="lens-dot"></span>tag<b>lens</b></div>
+  <button id="btnMenu" class="topbtn nodrag" type="button" title="菜单">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><line x1="2" y1="4.5" x2="14" y2="4.5"/><line x1="2" y1="8" x2="14" y2="8"/><line x1="2" y1="11.5" x2="14" y2="11.5"/></svg>
+  </button>
+  <button id="btnSide" class="topbtn nodrag" type="button" title="折叠 / 展开侧栏（Ctrl+B）">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><line x1="6" y1="2.5" x2="6" y2="13.5"/></svg>
+  </button>
+  <button id="btnSearch" class="topbtn nodrag" type="button" title="搜索（Ctrl+K）">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.2"/><line x1="10.2" y1="10.2" x2="14" y2="14"/></svg>
+  </button>
+  <button id="btnBack" class="topbtn nodrag" type="button" title="后退（Alt+←）">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><polyline points="9.5,3.5 5,8 9.5,12.5"/></svg>
+  </button>
+  <button id="btnFwd" class="topbtn nodrag" type="button" title="前进（Alt+→）">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><polyline points="6.5,3.5 11,8 6.5,12.5"/></svg>
+  </button>
+  <span class="spacer"></span>
+  <button id="actLark" class="topbtn wide nodrag" type="button" title="实时看飞书会话和消息，直接回复；单条可收进池子">
+    <span class="tb-ico">☴</span><span class="tb-txt">飞书</span>
+  </button>
+  <!-- 窗口按钮：只在原生壳里出现（浏览器里没有窗口可关） -->
+  <div id="winbtns" class="nodrag" hidden>
+    <button id="winMin" class="winbtn" type="button" title="最小化">
+      <svg viewBox="0 0 12 12" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6"/></svg>
+    </button>
+    <button id="winMax" class="winbtn" type="button" title="最大化 / 还原">
+      <svg viewBox="0 0 12 12" aria-hidden="true"><rect x="2.5" y="2.5" width="7" height="7"/></svg>
+    </button>
+    <button id="winClose" class="winbtn danger" type="button" title="关闭">
+      <svg viewBox="0 0 12 12" aria-hidden="true"><line x1="3" y1="3" x2="9" y2="9"/><line x1="9" y1="3" x2="3" y2="9"/></svg>
+    </button>
   </div>
-  <div class="spacer"></div>
-  <button id="btnHelp" type="button" class="mini">这是什么？</button>
 </header>
 
+<!-- 搜索页（照 CC desktop：放大镜点开一个居中的搜索层，不常驻一个输入框） -->
+<div id="searchOverlay" class="overlay top" hidden>
+  <div class="searchbox">
+    <div class="srow">
+      <svg class="tsico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.2"/><line x1="10.2" y1="10.2" x2="14" y2="14"/></svg>
+      <input id="search" placeholder="搜索条目、标签…" autocomplete="off">
+      <button id="searchClose" class="ghost micro" type="button" title="关掉（Esc）">✕</button>
+    </div>
+    <div id="searchHits"></div>
+  </div>
+</div>
+
 <main>
-  <aside id="taskbar">
-    <div class="tb-head">
-      <h3>任务</h3>
-      <span class="spacer"></span>
-      <button id="btnSync" class="mini" type="button" title="立即从飞书 / Gerrit / Jenkins 拉取">同步</button>
-      <button id="btnCfg" class="mini" type="button" title="配置任务来源">设置</button>
-      <button id="btnTbCollapse" class="mini" type="button" title="收起任务栏">«</button>
-    </div>
-    <div id="syncLine" class="hint"></div>
-    <form id="taskAdd">
-      <input id="taskTitle" placeholder="快速添加：随手记 / 贴个链接…" autocomplete="off">
-      <input id="taskUrl" placeholder="链接（可选）" autocomplete="off">
-      <div class="row right" style="margin-top:0">
-        <button class="mini">添加</button>
-      </div>
-    </form>
-    <div class="row" style="margin-top:2px">
-      <label class="chk"><input type="checkbox" id="chkShowDone"> 已完成</label>
-      <label class="chk"><input type="checkbox" id="chkShowHidden"> 已隐藏</label>
-    </div>
-    <div id="taskList"></div>
-  </aside>
-
+  <!-- 侧栏：透镜（过滤器）+ 池子三视图，CCD 式可拖宽 -->
   <aside id="side">
-    <section class="card">
-      <h3>添加节点</h3>
-      <form id="addForm">
-        <input id="addLabel" placeholder="名称，如 报告.docx 或 状态:草稿" autocomplete="off" required>
-        <input id="addRef" placeholder="关联文件路径（可选）" autocomplete="off">
-        <button>添加</button>
-      </form>
-      <div class="hint">文件条目和标签都是「节点」，加进来之后互相连线即可。</div>
-    </section>
-
-    <section class="card">
-      <h3>筛选</h3>
-      <form id="queryForm">
-        <input id="queryInput" placeholder="输入标签名筛选，支持 * 通配" autocomplete="off">
-      </form>
-      <div class="hint">空格=同时满足 · OR=或 · -排除 · "带 空格" · name:按名字 · has:ref=有文件路径</div>
-      <div class="row">
-        <label class="chk" title="每条关系都记录来源；勾上后 AI 推断的标签不参与筛选">
-          <input type="checkbox" id="chkAsserted"> 隐藏 AI 推断的标签
-        </label>
-        <button id="btnSaveCol" class="mini" type="button">存为集合</button>
+    <div id="sideScroll">
+      <div class="side-sec" id="secLens">
+        <div class="side-head" data-sec="lens"><span class="ht">透镜</span><span class="chev">›</span>
+          <span class="side-hint" title="透镜 = 过滤器：挑一组项进来。挑标签 = 包含它标记的一切；挑普通项 = 只包含它自己（但会把它的上级标签画出来）">?</span>
+          <span class="spacer"></span>
+          <button id="btnNewSys" class="ghost micro" type="button" title="新建过滤器">＋</button>
+        </div>
+        <div class="collapse"><div class="side-body" id="lensList"></div></div>
       </div>
-      <div id="queryInfo" class="hint"></div>
-    </section>
 
-    <section class="card grow">
-      <h3>节点 <span id="nodeCount" class="hint"></span><span id="colBanner"></span></h3>
-      <div id="nodeList" class="list"></div>
-    </section>
+      <div class="side-sec" id="secPool">
+        <!-- CCD 式整行三段单选：平铺 / 标签 / 链路图（池子字样退役） -->
+        <div class="side-head static seghead">
+          <div class="seg segfull" id="viewSeg">
+            <button data-view="flat" type="button" title="按时间平铺">平铺</button>
+            <button data-view="tree" type="button" title="按当前透镜的标签逐级分组；一个条目打了几个标签就出现在几处">标签</button>
+            <button data-view="dag" type="button" title="把标签关系画成图当导航用：单击条目点在右边打开，双击任意点聚焦它和相连的">链路图</button>
+          </div>
+        </div>
+        <div id="tagFilterRow"></div>
+        <div id="poolWrap">
+          <div id="poolList"></div>
+          <div id="poolEmpty" hidden>
+            <p class="serif">池子是空的</p>
+            <p class="hint">在空白处右键 →「＋ 新条目…」放东西进来，<br>或 Ctrl+V 直接贴截图。</p>
+          </div>
+        </div>
 
-    <section class="card" id="detailCard" hidden>
-      <h3>选中的节点</h3>
-      <div id="detail"></div>
-    </section>
+        <!-- 「链路图」页签：图就地替换池子列表，当导航栏用（不再占主区域） -->
+        <div id="graphWrap" hidden>
+          <svg id="dag"></svg>
+          <div id="graphCrumb" hidden>
+            <button id="crumbAll" class="mini" type="button">← 全部</button>
+            <span id="crumbName" class="hint"></span>
+          </div>
+          <div id="graphCtl">
+            <button id="btnFit" class="ghost micro" type="button" title="重新取景">适应</button>
+          </div>
+          <!-- 连线模式的提示条（预备态 / 会话中） -->
+          <div id="linkHint" hidden></div>
+          <div id="graphEmpty" hidden>
+            <p class="serif">还没有标签结构</p>
+            <p class="hint">右键条目 →「标签」打上标签；<br>给标签再挂上级标签就形成层级。</p>
+          </div>
+        </div>
+      </div>
+    </div>
 
-    <section class="card">
-      <h3>集合 <span class="hint">保存的筛选 + 手工修正</span></h3>
-      <div id="colList" class="list"></div>
-    </section>
+    <!-- CC desktop 式的底部管理横栏：身份 + ⌄ 菜单，右侧几个小动作 -->
+    <div id="sideBottom">
+      <button id="sbMain" type="button" title="设置与更多（Ctrl+,）">
+        <span class="sb-mark"></span>
+        <span class="sb-txt"><b id="sbName">taglens</b><span id="sbSub" class="sb-sub"></span></span>
+        <span class="sb-chev">⌄</span>
+      </button>
+      <button id="sbTheme" class="ghost micro" type="button" title="切换深浅色">◐</button>
+      <button id="sbHelp" class="ghost micro" type="button" title="这是什么？">?</button>
+      <button id="sbSettings" class="ghost micro" type="button" title="设置（Ctrl+,）">⚙</button>
+    </div>
   </aside>
+  <div id="sideResize" title="拖动调整宽度 · 双击复原"></div>
 
-  <section id="graphWrap">
-    <div id="graphBar">
-      <label class="chk" title="文件节点 = 没有被任何节点当作标签的节点">
-        <input type="checkbox" id="chkShowItems" checked> 显示文件节点
-      </label>
-      <button id="btnLinkMode" class="mini" type="button">连线模式</button>
-      <select id="linkKind" title="要创建的关系类型">
-        <option value="is">is · 打标签（可传递）</option>
-        <option value="as">as · 同义别名</option>
-      </select>
-      <select id="linkSource" title="这条关系是谁标的；AI 推断的关系可以随时被过滤掉">
-        <option value="human">human · 人工</option>
-        <option value="rule:auto">rule:auto · 规则</option>
-        <option value="model:demo@1">model:demo@1 · AI 推断</option>
-      </select>
-      <button id="btnFit" class="mini" type="button">适应窗口</button>
-      <span class="hint">实线 = is 标签 · 虚线 = as 别名 · 悬停节点可看标签逐级传递</span>
+  <!-- 主区域：随选中对象切换 -->
+  <section id="content">
+    <!-- CCD 式紧凑导航栏：一条 34px，点 + 标题 + 右侧小动作 -->
+    <div id="insHead" hidden>
+      <span id="insDot"></span>
+      <div id="insTitle"></div>
+      <span class="spacer"></span>
+      <button id="docMode" class="ghost micro" type="button" title="在「读正文」和「开网页」之间切换" hidden></button>
+      <button id="webReload" class="ghost micro" type="button" title="重新加载预览" hidden>刷新</button>
+      <button id="insOpen" class="ghost micro" type="button" title="用系统默认方式打开" hidden>打开</button>
+      <button id="insMenu" class="ghost micro" type="button" title="更多操作">⋯</button>
+      <button id="insClose" class="ghost micro" type="button" title="取消选中">✕</button>
     </div>
-    <div id="linkBanner" hidden>
-      连线模式：<b>先点要被打标签的节点，再点作为标签的节点</b>。连完自动继续；再点一次「连线模式」退出。
+
+    <div class="ins-view" id="viewImage" hidden>
+      <div class="ins-scroll"><img id="insImg" alt=""></div>
     </div>
-    <svg id="dag"></svg>
-    <div id="emptyHint" hidden>
-      <p>这套系统还没有任何节点。</p>
-      <p><button id="btnSeed" type="button">创建一套演示数据（放在独立系统里，可整套删除）</button></p>
-      <p class="hint">或者直接用左侧「添加节点」从零开始。</p>
+
+    <!-- 小飞书：左会话列表 + 右消息流 / 发送框；实时轮询，单条可收进池子 -->
+    <div class="ins-view" id="viewLark" hidden>
+      <div id="larkWrap">
+        <div id="larkSide">
+          <div id="larkSearchRow">
+            <input id="larkSearch" placeholder="搜会话…" autocomplete="off">
+            <button id="larkChatsReload" class="ghost micro" type="button" title="重新拉取会话列表">↻</button>
+          </div>
+          <div id="larkChats"></div>
+        </div>
+        <div id="larkMain">
+          <div id="larkHead">
+            <span id="larkChatName" class="hint">← 选一个会话</span>
+            <span class="spacer"></span>
+            <button id="larkPin" class="ghost micro" type="button" title="把这个会话收进池子" hidden>收进池子</button>
+            <button id="larkOpenChat" class="ghost micro" type="button" title="在飞书客户端打开" hidden>去飞书</button>
+          </div>
+          <div id="larkMsgs"><div id="larkEmpty" class="hint">左边选一个会话，消息会实时刷新（20 秒一轮）。</div></div>
+          <div id="larkComposer">
+            <input id="larkInput" placeholder="发消息…（Enter 发送）" autocomplete="off" disabled>
+            <button id="larkSend" class="mini primary" type="button" disabled>发送</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="ins-view" id="viewWeb" hidden>
+      <!-- 设备可信授权的提示条：原生预览是系统窗口，盖住一切 DOM，所以提示
+           必须放在**预览矩形之外**（挤在它上面），否则用户永远看不到。 -->
+      <div id="pvNotice" hidden>
+        <span id="pvNoticeText"></span>
+        <span class="spacer"></span>
+        <button id="pvReload" class="mini" type="button">重新加载</button>
+        <button id="pvRestartLark" class="mini" type="button">重启飞书客户端</button>
+        <button id="pvNoticeX" class="ghost micro" type="button" title="关掉">✕</button>
+      </div>
+      <iframe id="insFrame" referrerpolicy="no-referrer-when-downgrade"></iframe>
+      <div id="pvHost" hidden></div><!-- 壳内原生预览的占位矩形：量它的位置发给宿主 -->
+      <div id="webBlocked" hidden>
+        <div class="blocked-card">
+          <p class="serif" id="webBlockTitle">这个站点不允许被内嵌</p>
+          <p class="hint" id="webBlockReason"></p>
+          <div class="row center">
+            <button id="webSplit" class="primary" type="button">分屏预览</button>
+            <button id="webFocus" class="primary" type="button" hidden>带到前面</button>
+            <button id="webRedock" class="mini" type="button" hidden>贴回右侧</button>
+            <button id="webOpen" class="mini" type="button">在浏览器打开</button>
+            <button id="webCopy" class="mini" type="button">复制链接</button>
+          </div>
+          <p class="hint" id="webSplitHint">分屏预览是一个真正的浏览器窗口：登录态齐全、可交互；<br>之后选中别的链接会自动在同一个窗里切换，关掉它就回到这张卡。</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- 飞书文档「读正文」：正文走用户身份的 API 直接取回来自己渲染，
+         不用去撞预览里那道设备可信墙（见 sync.hpp 的说明） -->
+    <div class="ins-view" id="viewDoc" hidden>
+      <div class="ins-scroll">
+        <article id="docBody"></article>
+      </div>
+    </div>
+
+    <div class="ins-view" id="viewText" hidden>
+      <div class="ins-scroll"><pre id="insText" class="textbody"></pre></div>
+      <div class="ins-foot"><button id="insEditText" class="mini" type="button">编辑内容</button></div>
+    </div>
+
+    <div class="ins-view" id="viewInfo" hidden>
+      <div class="ins-scroll"><div id="insInfo"></div></div>
+    </div>
+
+    <!-- 无选中时的空态（链路图在侧栏页签里，主区域只放被选中的东西） -->
+    <div class="ins-view" id="viewIdle" hidden>
+      <div id="idleBox">
+        <div id="idleName" class="serif"></div>
+        <p class="hint">左侧点条目在这里看 · 侧栏「链路图」页签点节点也一样<br>飞书会话 / 消息条目会直接定位到那条会话</p>
+      </div>
     </div>
   </section>
 </main>
 
-<!-- 通用输入 / 确认对话框 -->
+<!-- 通用输入 / 确认 -->
 <div id="dlg" class="overlay top" hidden>
   <div class="mbox">
-    <h3 id="dlgTitle"></h3>
+    <h3 id="dlgTitle" class="serif"></h3>
     <p id="dlgHint" class="hint"></p>
     <input id="dlgInput" autocomplete="off" hidden>
     <div class="row right">
       <button id="dlgCancel" class="mini" type="button">取消</button>
-      <button id="dlgOk" type="button">确定</button>
+      <button id="dlgOk" class="primary" type="button">确定</button>
     </div>
   </div>
 </div>
 
-<!-- 复制到其他系统 -->
-<div id="pm" class="overlay" hidden>
-  <div class="mbox">
-    <h3>复制到其他系统</h3>
-    <p id="pmWhat" class="hint"></p>
-    <select id="pmTarget"></select>
-    <label class="chk"><input type="checkbox" id="pmClosure" checked> 连同它的标签一起复制（推荐）</label>
-    <label class="chk"><input type="checkbox" id="pmInferred"> 也复制 AI 推断的关系（默认不带）</label>
-    <p class="hint">复制是单向的：原系统不受影响；目标里同名节点会直接复用，不会重复。</p>
-    <div class="row right">
-      <button id="pmCancel" class="mini" type="button">取消</button>
-      <button id="pmOk" type="button">复制</button>
-    </div>
-  </div>
-</div>
-
-<!-- 系统管理 -->
-<div id="mgr" class="overlay" hidden>
+<!-- 透镜（过滤器）：起名 + 勾选要包含的项。标签在前、按层级缩进；普通项在后 -->
+<div id="pick" class="overlay top" hidden>
   <div class="mbox wide">
-    <h3>管理标签系统</h3>
-    <p class="hint">归档 = 收起来但保留数据；删除 = 整套抹掉（节点、关系、集合一起删，不可恢复）。</p>
-    <div id="mgrList"></div>
-    <div class="row right"><button id="mgrClose" class="mini" type="button">关闭</button></div>
+    <h3 id="pickTitle" class="serif">新建过滤器</h3>
+    <p class="hint">勾<b>标签</b> = 包含它标记的一切；勾<b>普通项</b> = 只包含它自己（它的上级标签会画出来，但不把上级的其他孩子带进来）。</p>
+    <input id="pickName" placeholder="过滤器名字" autocomplete="off">
+    <input id="pickSearch" placeholder="过滤这个列表…" autocomplete="off">
+    <div id="pickList"></div>
+    <div class="row right">
+      <span id="pickCount" class="hint"></span>
+      <span class="spacer"></span>
+      <button id="pickCancel" class="mini" type="button">取消</button>
+      <button id="pickOk" class="primary" type="button">确定</button>
+    </div>
+  </div>
+</div>
+
+<!-- 添加：每种对象一套自己的表单 -->
+<div id="add" class="overlay" hidden>
+  <div class="mbox">
+    <h3 class="serif">添加到池子</h3>
+    <div class="seg full" id="addTabs">
+      <button data-tab="text" type="button">文字</button>
+      <button data-tab="url" type="button">链接</button>
+      <button data-tab="file" type="button">文件</button>
+      <button data-tab="image" type="button">图片</button>
+      <button data-tab="tag" type="button">标签</button>
+    </div>
+
+    <div class="add-pane" data-pane="text">
+      <label>内容</label>
+      <textarea id="addTextBody" rows="6" placeholder="随手记、一段话、粘贴的文本…"></textarea>
+    </div>
+    <div class="add-pane" data-pane="url" hidden>
+      <label>链接</label>
+      <input id="addUrlRef" placeholder="https://…" autocomplete="off">
+      <label>显示名称 <span class="hint">可选，留空用域名</span></label>
+      <input id="addUrlLabel" placeholder="如：aipl 修复 change" autocomplete="off">
+    </div>
+    <div class="add-pane" data-pane="file" hidden>
+      <label>文件路径</label>
+      <input id="addFileRef" placeholder="C:\…（也可以粘贴进来）" autocomplete="off">
+      <label>显示名称 <span class="hint">默认取文件名</span></label>
+      <input id="addFileLabel" autocomplete="off">
+    </div>
+    <div class="add-pane" data-pane="image" hidden>
+      <div id="addImgZone" tabindex="0">
+        <span id="addImgHint">在这里 Ctrl+V 粘贴截图，或</span>
+        <button id="addImgPick" class="mini" type="button">选择图片文件</button>
+        <input id="addImgFile" type="file" accept="image/*" hidden>
+        <img id="addImgPreview" hidden alt="">
+      </div>
+      <label>显示名称 <span class="hint">可选</span></label>
+      <input id="addImgLabel" placeholder="默认按时间命名" autocomplete="off">
+    </div>
+    <div class="add-pane" data-pane="tag" hidden>
+      <label>标签名</label>
+      <input id="addTagLabel" placeholder="如 状态:进行中（用「命名空间:名字」会自动同色）" autocomplete="off">
+      <label>上级标签 <span class="hint">可选；形成层级，查上级时下级一并命中</span></label>
+      <input id="addTagParent" list="labelList" placeholder="留空 = 顶层标签" autocomplete="off">
+    </div>
+
+    <div class="row right">
+      <button id="addToImport" class="ghost mini" type="button">要加飞书的东西？走导入 →</button>
+      <span class="spacer"></span>
+      <button id="addCancel" class="mini" type="button">取消</button>
+      <button id="addOk" class="primary" type="button">添加</button>
+    </div>
+  </div>
+</div>
+
+<!-- 编辑条目 -->
+<div id="edit" class="overlay" hidden>
+  <div class="mbox">
+    <h3 class="serif">编辑</h3>
+    <div class="add-pane">
+      <label id="editLabelLabel">名称</label>
+      <input id="editLabel" autocomplete="off">
+      <div id="editRefWrap">
+        <label>路径 / 链接</label>
+        <input id="editRef" autocomplete="off">
+      </div>
+      <div id="editKindWrap">
+        <label>类型</label>
+        <select id="editKind"></select>
+      </div>
+      <label id="editNoteLabel">备注</label>
+      <textarea id="editNote" rows="4"></textarea>
+    </div>
+    <div class="row right">
+      <button id="editCancel" class="mini" type="button">取消</button>
+      <button id="editOk" class="primary" type="button">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 从飞书导入 -->
+<div id="imp" class="overlay" hidden>
+  <div class="mbox wide">
+    <h3 class="serif">从飞书导入</h3>
+    <div class="seg full" id="impTabs">
+      <button data-tab="todo" type="button">待办</button>
+      <button data-tab="events" type="button">日程</button>
+      <button data-tab="chats" type="button">会话</button>
+      <button data-tab="msgs" type="button">消息</button>
+    </div>
+    <div class="row" id="impCtl">
+      <select id="impDays" hidden>
+        <option value="1">今天</option>
+        <option value="3">3 天内</option>
+        <option value="7" selected>7 天内</option>
+        <option value="14">14 天内</option>
+        <option value="31">31 天内</option>
+      </select>
+      <input id="impQuery" placeholder="搜索关键词…" autocomplete="off" hidden style="flex:1">
+      <button id="btnImpFetch" class="mini primary" type="button">拉取</button>
+      <span id="impStatus" class="hint"></span>
+    </div>
+    <div id="impList"></div>
+    <div class="row right">
+      <span id="impCount" class="hint"></span>
+      <button id="impCancel" class="mini" type="button">关闭</button>
+      <button id="impAdd" class="primary" type="button">加入池子</button>
+    </div>
+  </div>
+</div>
+
+<!-- 设置台（照 CC desktop：左搜索 + 分组导航，右滚动内容） -->
+<div id="settings" class="overlay" hidden>
+  <div class="sbox">
+    <nav id="setNav">
+      <div class="set-search"><input id="setSearch" placeholder="搜索…" autocomplete="off"></div>
+      <div id="setNavList"></div>
+    </nav>
+    <div class="set-main">
+      <button id="setClose" class="ghost mini set-x" type="button" title="关闭">✕</button>
+      <div id="setBody"></div>
+    </div>
   </div>
 </div>
 
 <!-- 帮助 -->
 <div id="help" class="overlay" hidden>
   <div class="mbox wide">
-    <h3>这是什么</h3>
+    <h3 class="serif">这是什么</h3>
     <div class="help-body">
-      <p><b>节点</b>：文件条目和标签是同一种东西。一个节点被别的节点指过，它就自动成为标签。</p>
-      <p><b>is 关系（打标签）</b>：A —is→ B 表示「A 有标签 B」。标签也能再打标签；查上级标签时，挂在下级标签上的东西会被一并找到（传递）。任何会成环的连线都会被拒绝。</p>
-      <p><b>as 关系（别名）</b>：两个名字是同一个意思时用它合并，之后搜哪个拼写都能命中。</p>
-      <p><b>标签系统</b>：一整套独立的标签空间，随开随扔——为一个任务新建一套，做完就归档；要延续就 fork，或把个别节点「复制到其他系统」。</p>
-      <p><b>来源</b>：每条关系都记录是谁标的（人工 / 规则 / AI 推断）。「隐藏 AI 推断」只看可靠部分；跨系统复制默认不带 AI 推断的关系。</p>
-      <p><b>集合</b>：保存一条筛选，还能手工把个别节点强制加入或排除（手工优先于筛选）。</p>
-      <p><b>筛选语法</b>：<code>角色:*</code> 通配 · <code>a b</code> 同时满足 · <code>a OR b</code> · <code>-a</code> 排除 · <code>"带 空格"</code> · <code>name:x*</code> 按节点自身名字 · <code>has:ref</code> 有文件路径</p>
+      <p><b>池子</b>：所有要组织的东西都在左栏这一个列表里——文字、链接、文件、截图、飞书对象。在列表空白处右键 →「＋ 新条目…」按类型给表单；Ctrl+V 直接贴截图。</p>
+      <p><b>标签</b>：标签是一种专门的条目，<b>只有标签能被打到别的条目上</b>。右键条目 →「标签」，在列表里勾/去勾（点了不关，可连点几个），底部可新建；给标签挂「上级标签」就形成层级。</p>
+      <p><b>池子三种视图</b>：「平铺」按时间；「标签」沿层级逐级展开，条目打了几个标签就出现在几处；<b>「链路图」把标签关系画成图，当导航用</b>——单击条目点在右边打开它，双击任意节点把它和相连的点聚到中间、无关的淡出到四周，再双击（或「← 全部」）退出。</p>
+      <p><b>透镜</b>：一套独立的标签关系。换透镜，条目不变、关系换掉。</p>
+      <p><b>主区域</b>：只放被选中的东西。选图片看大图；<b>选链接直接在这里打开网页</b>（原生壳里任何站点都能开，登录态首次要在预览里登一次；普通浏览器里受内嵌限制的站点走复用的分屏弹窗）；选文字看全文；<b>选飞书会话 / 消息会直接跳到那条会话</b>（消息还会滚到并高亮那一条）；其余看信息卡。</p>
+      <p><b>条目操作</b>：单击选中，双击打开，行尾「⋯」或右键出菜单。</p>
     </div>
     <div class="row right"><button id="helpClose" class="mini" type="button">关闭</button></div>
-  </div>
-</div>
-
-<!-- 同步设置 -->
-<div id="cfg" class="overlay" hidden>
-  <div class="mbox wide">
-    <h3>同步设置</h3>
-    <p class="hint">凭据只存在本机 taglens_config.json（明文，勿同步到别处）；留空 = 不启用该来源。</p>
-    <div class="cfg-grid">
-      <label>同步间隔</label>
-      <input id="cfgMinutes" type="number" min="1" title="分钟">
-      <label>飞书</label>
-      <label class="chk"><input type="checkbox" id="cfgLark"> 拉取我的任务 + 审批待办（走 lark-cli，无需配置凭据）</label>
-    </div>
-    <h4>Gerrit</h4>
-    <div class="cfg-grid">
-      <label>地址</label><input id="cfgGBase" placeholder="https://gerrit.example.com">
-      <label>用户名</label><input id="cfgGUser" autocomplete="off">
-      <label>HTTP 密码</label><input id="cfgGPass" type="password" placeholder="Gerrit 网页 Settings → HTTP Credentials 生成" autocomplete="new-password">
-      <label>查询</label><textarea id="cfgGQueries" rows="2" placeholder="每行一个 Gerrit 查询"></textarea>
-    </div>
-    <h4>Jenkins</h4>
-    <div class="cfg-grid">
-      <label>地址</label><input id="cfgJBase" placeholder="https://jenkins.example.com">
-      <label>用户名</label><input id="cfgJUser" autocomplete="off">
-      <label>API Token</label><input id="cfgJToken" type="password" placeholder="Jenkins 头像 → Security → API Token" autocomplete="new-password">
-      <label>关注的 Job</label><textarea id="cfgJJobs" rows="2" placeholder="每行一个，如 folder/job-name"></textarea>
-    </div>
-    <div class="row right">
-      <button id="cfgCancel" class="mini" type="button">取消</button>
-      <button id="cfgSave" type="button">保存</button>
-    </div>
   </div>
 </div>
 
 <!-- 连接失败 -->
 <div id="conn" class="overlay conn-top" hidden>
   <div class="mbox">
-    <h3 id="connTitle">连不上后端服务</h3>
-    <p id="connMsg" class="hint"></p>
-    <pre id="connCmd">双击项目目录的 start_taglens.cmd
-（完整说明见项目 README.md）</pre>
+    <h3 class="serif">连不上后端服务</h3>
+    <p class="hint">刚才这一次请求没送达。服务没在跑就先启动，再点「重试」。</p>
+    <pre>双击 build\taglens_shell.exe（会自动拉起服务）
+或手动：build\taglens_server.exe --port 8787 --db taglens_data.json --web web</pre>
     <div class="row right">
       <button id="btnConnClose" class="mini" type="button">关闭</button>
-      <button id="btnRetry" type="button">重试</button>
+      <button id="btnRetry" class="primary" type="button">重试</button>
     </div>
   </div>
 </div>
 
+<!-- 菜单是一叠面板：#menu 是第 0 层，子菜单按需再开 #submenu / #submenu2…
+     （标签子菜单要照「标签」视图那样逐级展开，单层子菜单不够用了） -->
+<div id="menu" class="menupanel" hidden></div>
+<div id="submenu" class="menupanel sub" hidden></div>
+<div id="submenu2" class="menupanel sub" hidden></div>
+<div id="submenu3" class="menupanel sub" hidden></div>
+<div id="submenu4" class="menupanel sub" hidden></div>
+<div id="submenu5" class="menupanel sub" hidden></div>
 <datalist id="labelList"></datalist>
 <div id="toast" hidden></div>
 <script src="app.js"></script>

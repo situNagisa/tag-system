@@ -8,10 +8,10 @@ set "PATH=%TMP%\msys64\ucrt64\bin;%PATH%"
 if not exist build mkdir build
 
 set FLAGS=-std=c++26 -fcontracts -freflection -O2 -static -Iinclude
-set APPSRC=src/http.cpp src/proc.cpp src/sync.cpp src/tasks.cpp
+set APPSRC=src/http.cpp src/proc.cpp src/sync.cpp
 
 echo [1/2] taglens_server.exe ...
-g++ %FLAGS% src/main.cpp %APPSRC% -o build/taglens_server.exe -lstdc++exp -lws2_32 || goto :err
+g++ %FLAGS% src/main.cpp %APPSRC% -o build/taglens_server.exe -lstdc++exp -lws2_32 -lshell32 || goto :err
 
 echo [2/2] taglens_tests.exe ...
 g++ %FLAGS% tests/tests.cpp %APPSRC% -o build/taglens_tests.exe -lstdc++exp -lws2_32 || goto :err

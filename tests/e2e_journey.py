@@ -1,159 +1,295 @@
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""端到端用户旅程：像真实 UI 一样打真实 server（默认 127.0.0.1:8787）。
+"""taglens v2 端到端旅程：打一个正在运行的服务，像 UI 一样走一遍。
 
-覆盖：资产加载 → 同步（真实 lark-cli）→ 设置保存 → 手动任务(中文) →
-+视图(种子系统) → 打标签/建 DAG/环拒绝 → 查询 → 集合+补丁 → promote →
-done/hide/删除 → fork/归档/删除系统+关联清理 → 同步期间并发 state。
+用法:
+    python tests/e2e_journey.py [port] [--with-lark]
 
-用法: python tests/e2e_journey.py [port]
+默认只走本地 op（CI 友好）；--with-lark 追加真实 lark-cli 拉取（需要本机
+已认证的飞书环境）。脚本自己清理自己创建的东西，跑完池子/透镜/任务数量
+应回到起点。
 """
 import json
 import sys
-import threading
-import time
 import urllib.request
 
-BASE = f"http://127.0.0.1:{sys.argv[1] if len(sys.argv) > 1 else 8787}"
-passed, failed = 0, 0
+PORT = 8787
+WITH_LARK = False
+for a in sys.argv[1:]:
+    if a == "--with-lark":
+        WITH_LARK = True
+    elif a.isdigit():
+        PORT = int(a)
+BASE = f"http://127.0.0.1:{PORT}"
+
+ok_n = 0
+fail_n = 0
 
 
-def check(cond, what):
-    global passed, failed
+def check(name, cond, extra=""):
+    global ok_n, fail_n
     if cond:
-        passed += 1
-        print(f"  ok  {what}")
+        ok_n += 1
+        print(f"  ok  {name}")
     else:
-        failed += 1
-        print(f"FAIL  {what}")
+        fail_n += 1
+        print(f"FAIL  {name}  {extra}")
 
 
-def get(path):
-    with urllib.request.urlopen(BASE + path, timeout=120) as r:
-        return r.status, r.read()
+def http(path, data=None, headers=None, raw=False):
+    req = urllib.request.Request(BASE + path, data=data, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        body = r.read()
+        return (r.status, body) if raw else (r.status, json.loads(body))
 
 
-def op(op_name, **params):
-    body = json.dumps({"op": op_name, **params}, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        BASE + "/api/op", data=body, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=180) as r:
-        return json.loads(r.read().decode("utf-8"))
+def op(opname, **kw):
+    kw["op"] = opname
+    payload = json.dumps(kw, ensure_ascii=False).encode("utf-8")
+    _, j = http("/api/op", payload, {"Content-Type": "application/json"})
+    return j
 
 
 def state():
-    return json.loads(get("/api/state")[1].decode("utf-8"))
+    _, j = http("/api/state")
+    return j
 
 
-print("== 1. 页面资产 ==")
-st, page = get("/")
-check(st == 200 and "任务与标签".encode() in page, "index.html 200 且标题正确")
-check(get("/app.js")[0] == 200, "app.js 200")
-check(get("/style.css")[0] == 200, "style.css 200")
+def by_label(st, label):
+    return next((i for i in st["items"] if i["label"] == label), None)
 
-print("== 2. 同步（真实 lark-cli, --as user）==")
-r = op("tasks.sync")
-check(r.get("ok") is True, "tasks.sync ok")
-srcs = {s["source"]: s for s in r.get("sources", [])}
-check(srcs.get("lark-task", {}).get("ok") is True,
-      f"lark-task ok（err={srcs.get('lark-task', {}).get('error', '')[:60]}）")
-check(srcs.get("lark-approval", {}).get("ok") is True,
-      f"lark-approval ok（err={srcs.get('lark-approval', {}).get('error', '')[:60]}）")
-d = state()
-lark_tasks = [t for t in d["tasks"] if t["source"] == "lark-task"]
-check(len(lark_tasks) >= 1, f"同步到 {len(lark_tasks)} 条飞书任务")
-check(all(not t["stale"] for t in lark_tasks), "飞书任务均非失联")
 
-print("== 3. 设置保存（saveCfg 同款载荷）==")
-cfg = d["config"]
-cfg["sync_minutes"] = 7
-r = op("config.set", config=cfg)
-check(r.get("ok") is True, "config.set ok")
-check(state()["config"]["sync_minutes"] == 7, "sync_minutes 往返 7")
-cfg["sync_minutes"] = 5
-op("config.set", config=cfg)
+def main():
+    print(f"== taglens v2 e2e @ {BASE} ==")
 
-print("== 4. 手动任务（中文）==")
-r = op("task.add", title="联调 aipl 的 ibus 通路", url="https://example.com/x")
-tid = r["id"]
-check(r.get("ok") is True and tid.startswith("manual:"), "task.add 中文标题")
-t = next(t for t in state()["tasks"] if t["id"] == tid)
-check(t["title"] == "联调 aipl 的 ibus 通路", "中文标题字节级完好")
+    # 1. 静态资源
+    for p in ("/", "/app.js", "/style.css"):
+        code, _ = http(p, raw=True)
+        check(f"GET {p} -> 200", code == 200)
 
-print("== 5. +视图：种子系统 ==")
-r = op("task.newsystem", id=tid, name="联调视图")
-sysid, seed = r["system"], r["seed"]
-check(r.get("ok") is True, "task.newsystem ok")
-d = state()
-check(d["active"] == sysid, "新系统已激活")
-check(any(n["id"] == seed and n["ref"] == "https://example.com/x" for n in d["nodes"]),
-      "种子节点带 ref")
-check(sysid in next(t for t in d["tasks"] if t["id"] == tid)["systems"], "任务关联了系统")
+    st0 = state()
+    check("state.version == 2", st0.get("version") == 2)
+    # v5：透镜就是标签，新库默认「无透镜」（看全部），active 为空是正常的
+    check("默认无过滤器（看全部）", st0.get("active") == "")
+    check("过滤器是对象数组", isinstance(st0.get("lenses"), list))
+    base_items = len(st0["items"])
+    base_sys = len(st0["lenses"])
+    check("任务概念已退役（state 里没有 tasks）", "tasks" not in st0)
 
-print("== 6. 打标签 / DAG / 环拒绝 ==")
-r = op("tag.apply", item=seed, label="状态:进行中")
-tag1 = r["id"]
-check(r.get("ok") is True, "tag.apply 状态:进行中")
-r = op("tag.apply", item=tag1, label="状态:*")  # 标签打标签
-tag2 = r["id"]
-check(r.get("ok") is True, "标签给标签打标签")
-r = op("edge.add", child=tag2, parent=seed, kind="is")
-check(r.get("ok") is False and "循环" in r.get("error", ""), f"成环被拒: {r.get('error','')[:40]}")
-r = op("tag.apply", item=seed, label="proj:aipl", source="model:demo@1", confidence=0.6)
-check(r.get("ok") is True, "AI 推断标签")
+    made_items, made_sys, made_lenses = [], [], []
+    try:
+        # 2. 中文条目字节级完好
+        r = op("item.add", label="通路联调·记录①", ref="", kind="text",
+               note="第一行\n第二行")
+        made_items.append(r["id"])
+        st = state()
+        it = next(i for i in st["items"] if i["id"] == r["id"])
+        check("中文 label 完好", it["label"] == "通路联调·记录①")
+        check("多行 note 完好", it["note"] == "第一行\n第二行")
 
-print("== 7. 查询 ==")
-ids = op("query", expr="状态:*")["ids"]
-check(seed in ids and tag1 in ids, "查询 状态:* 命中种子+标签")
-ids = op("query", expr="proj:*", assertedOnly=True)["ids"]
-check(seed not in ids, "assertedOnly 滤掉 AI 推断")
+        # 3. addmany 按 ext 幂等 upsert
+        r = op("item.addmany", items=[
+            {"label": "外部A", "ref": "https://a", "kind": "url", "note": "", "ext": "e2e:a"},
+            {"label": "外部B", "ref": "https://b", "kind": "url", "note": "", "ext": "e2e:b"},
+        ])
+        check("addmany 首次全新增", r["added"] == 2 and r["updated"] == 0)
+        made_items += r["ids"]
+        r = op("item.addmany", items=[
+            {"label": "外部A·改", "ref": "https://a2", "kind": "url", "note": "n", "ext": "e2e:a"},
+        ])
+        check("addmany 再来是刷新不是重复", r["added"] == 0 and r["updated"] == 1)
+        st = state()
+        check("ext 刷新生效", by_label(st, "外部A·改") is not None and by_label(st, "外部A") is None)
+        check("池子没有重复", len(st["items"]) == base_items + 3)
 
-print("== 8. 集合 + 手工补丁 ==")
-col = op("col.create", name="进行中的", query="状态:进行中")["id"]
-ids = op("col.materialize", id=col)["ids"]
-check(seed in ids, "materialize 命中")
-op("col.patch", id=col, node=seed, action=-1)
-check(seed not in op("col.materialize", id=col)["ids"], "手工排除优先于查询")
+        # 4. 批量打标签 + 标签给标签打标签
+        ids2 = [made_items[1], made_items[2]]
+        r = op("tag.apply", items=ids2, label="e2e状态:进行中")
+        tag1 = r["id"]
+        made_items.append(tag1)
+        check("批量打标签 applied=2", r["applied"] == 2 and not r["errors"])
+        r = op("tag.apply", items=[tag1], label="e2e状态:*未完成")
+        tag2 = r["id"]
+        made_items.append(tag2)
+        st = state()
+        check("直接标签出现在 state.items[].tags",
+              tag1 in next(i for i in st["items"] if i["id"] == ids2[0])["tags"])
+        check("闭包出现在 effective",
+              tag2 in next(i for i in st["items"] if i["id"] == ids2[0])["effective"])
 
-print("== 9. promote ==")
-other = op("system.create", name="沉淀区", activate=False)["id"]
-r = op("promote", nodeIds=[seed], dst=other, includeClosure=True)
-check(r.get("ok") is True and r["copied"] >= 3, f"promote 带闭包复制 {r.get('copied')} 节点")
+        # 5. 查询：闭包 / name: / 排除 / assertedOnly
+        r = op("query", expr='"e2e状态:*未完成"')
+        check("按上级标签查询命中下级（传递）", ids2[0] in r["ids"] and ids2[1] in r["ids"])
+        r = op("query", expr='name:外部* -is:tag')
+        check("name: 通配查询", ids2[0] in r["ids"] and ids2[1] in r["ids"])
+        op("edge.add", child=made_items[0], parent=tag2,
+           source="model:e2e@1", confidence=0.5)
+        r = op("query", expr='"e2e状态:*未完成"', assertedOnly=True)
+        check("assertedOnly 滤掉 AI 推断边", made_items[0] not in r["ids"])
+        r = op("query", expr='"e2e状态:*未完成"')
+        check("不过滤时 AI 边参与", made_items[0] in r["ids"])
+        op("edge.del", child=made_items[0], parent=tag2)
 
-print("== 10. 任务标记 ==")
-op("task.done", id=tid, done=True)
-op("task.hide", id=tid, hidden=True)
-t = next(t for t in state()["tasks"] if t["id"] == tid)
-check(t["done"] and t["hidden"], "done+hidden 本地标记")
-op("task.done", id=tid, done=False)
-op("task.hide", id=tid, hidden=False)
+        # 6. 成环拒绝
+        r = op("edge.add", child=tag2, parent=tag1)
+        check("成环被拒且报路径", r["ok"] is False and "循环" in r["error"])
 
-print("== 11. fork / 归档 / 删除 + 关联清理 ==")
-fork = op("system.fork", id=sysid, name="联调视图fork")["id"]
-check(len(op("query", expr="")["ids"]) > 0, "fork 后原系统仍可查")
-op("system.archive", id=fork, archived=True)
-op("system.archive", id=fork, archived=False)
-op("system.delete", id=fork)
-op("system.delete", id=sysid)
-t = next(t for t in state()["tasks"] if t["id"] == tid)
-check(sysid not in t["systems"], "删系统后任务关联被清理")
-op("task.delete", id=tid)
-op("system.delete", id=other)
+        # 7. 只有标签能作父：内容条目当标签用要被拒
+        r = op("edge.add", child=tag1, parent=made_items[1])  # 外部B 是 url
+        check("内容条目不能当标签", r["ok"] is False and "不是标签" in r["error"])
+        # 同名文件不会被 tag.apply 捡走：先造一个与标签同名的 url 条目
+        r = op("item.add", label="e2e状态:进行中", ref="https://x", kind="url")
+        made_items.append(r["id"])
+        r = op("tag.apply", items=[made_items[0]], label="e2e状态:进行中")
+        check("tag.apply 仍解析到标签而非同名文件", r["id"] == tag1)
+        op("edge.del", child=made_items[0], parent=tag1)
 
-print("== 12. 同步期间并发 state ==")
-times = []
-def bg_sync():
-    op("tasks.sync")
-th = threading.Thread(target=bg_sync)
-th.start()
-time.sleep(0.3)
-for _ in range(3):
-    t0 = time.time()
-    st, _ = get("/api/state")
-    times.append(time.time() - t0)
-    check(st == 200, f"同步中 state 200（{times[-1]*1000:.0f}ms）")
-    time.sleep(0.4)
-th.join()
-check(max(times) < 3, "同步期间无请求被拖死")
+        # 7b. meta 随 addmany 入库并可回读
+        r = op("item.addmany", items=[{
+            "label": "带meta的日程", "ref": "https://applink.feishu.cn/e/9",
+            "kind": "lark-event", "note": "", "ext": "e2e:ev9",
+            "meta": {"date": "08-09", "start": "08-09 10:00", "end": "08-09 11:00",
+                     "organizer": "测试员"}}])
+        made_items += r["ids"]
+        st = state()
+        ev = next(i for i in st["items"] if i["ext"] == "e2e:ev9")
+        check("meta 入库回读", ev["meta"].get("organizer") == "测试员" and
+              ev["meta"].get("date") == "08-09")
 
-print(f"\n{'ALL PASSED' if failed == 0 else 'FAILURES'}: {passed} ok, {failed} fail")
-sys.exit(1 if failed else 0)
+        # 8. v6 合同：透镜 = 过滤器（一组挑进来的项，标签和普通项都收）
+        st_before = state()
+        edges_before = len(st_before["edges"])
+        r = op("lens.add", name="e2e过滤器", items=[tag1])
+        f1 = r["id"]
+        made_lenses.append(f1)
+        st = state()
+        f = next(x for x in st["lenses"] if x["id"] == f1)
+        check("过滤器落库", f["name"] == "e2e过滤器" and f["members"] == [tag1])
+        check("建过滤器不改关系", len(st["edges"]) == edges_before)
+        r = op("lens.add", name="   ")
+        check("过滤器名不能空", r["ok"] is False and "不能为空" in r["error"])
+
+        # 8b. 成员：标签和普通项都能进；重复加幂等；能单独移出
+        op("lens.additem", id=f1, items=[made_items[0]])
+        f = next(x for x in state()["lenses"] if x["id"] == f1)
+        check("普通项也能当成员", set(f["members"]) == {tag1, made_items[0]})
+        op("lens.additem", id=f1, items=[tag1])
+        f = next(x for x in state()["lenses"] if x["id"] == f1)
+        check("重复加是幂等的", len(f["members"]) == 2)
+        op("lens.delitem", id=f1, items=[made_items[0]])
+        f = next(x for x in state()["lenses"] if x["id"] == f1)
+        check("成员可以单独移出", f["members"] == [tag1])
+        r = op("lens.additem", id=f1, items=["ghost"])
+        check("成员必须是真实条目", r["ok"] is False and "条目不存在" in r["error"])
+
+        # 8c. 选中 / 「无」；改名
+        op("lens.activate", id=f1)
+        st = state()
+        check("选中的是过滤器 id", st["active"] == f1)
+        check("选中不动关系", len(st["edges"]) == edges_before)
+        r = op("lens.activate", id=tag1)
+        check("标签不是过滤器 id", r["ok"] is False and "不存在" in r["error"])
+        op("lens.rename", id=f1, name="e2e过滤器·改")
+        f = next(x for x in state()["lenses"] if x["id"] == f1)
+        check("过滤器能改名", f["name"] == "e2e过滤器·改")
+        op("lens.activate", id="")
+        check("「无」是合法选择", state()["active"] == "")
+
+        # 9. 排序 + 删除；删掉成员条目，过滤器里跟着剪掉
+        r = op("lens.add", name="e2e过滤器2", items=[])
+        f2 = r["id"]
+        made_lenses.append(f2)
+        check("顺序 = 建出来的顺序",
+              [x["id"] for x in state()["lenses"]][-2:] == [f1, f2])
+        op("lens.move", id=f2, before=f1)
+        check("可以拖动排序", [x["id"] for x in state()["lenses"]][-2:] == [f2, f1])
+        tag_b = op("tag.apply", items=[], label="e2e待删标签")["id"]
+        op("lens.additem", id=f2, items=[tag_b])
+        op("item.delete", ids=[tag_b])
+        f = next(x for x in state()["lenses"] if x["id"] == f2)
+        check("成员被删 -> 从过滤器里剪掉", f["members"] == [])
+        op("lens.activate", id=f2)
+        op("lens.del", id=f2)
+        made_lenses.remove(f2)
+        st = state()
+        check("删掉的正好是选中的 -> 退回「无」", st["active"] == "")
+        check("过滤器能删", f2 not in [x["id"] for x in st["lenses"]])
+
+        # 9b. v6 规则：标签父子互斥
+        big = op("tag.apply", items=[], label="e2eZ")["id"]
+        small = op("tag.apply", items=[], label="e2eZ子")["id"]
+        op("tag.apply", items=[small], label="e2eZ")          # e2eZ子 挂到 e2eZ 下
+        doc = op("item.add", label="e2e父子测试", ref="", kind="text")["id"]
+        made_items.append(doc)
+        op("tag.apply", items=[doc], label="e2eZ")            # 先挂笼统的
+        r = op("tag.apply", items=[doc], label="e2eZ子")       # 再挂具体的 -> 取代
+        check("更具体的标签取代上级", r["replaced"] == ["e2eZ"])
+        it = next(i for i in state()["items"] if i["id"] == doc)
+        check("只剩具体的那个标签", it["tags"] == [small])
+        r = op("tag.apply", items=[doc], label="e2eZ")        # 反过来 -> 拒绝
+        check("已有子标签时打父标签失败",
+              r["applied"] == 0 and any("e2eZ子" in e for e in r["errors"]))
+        op("item.delete", ids=[doc, small, big])
+        made_items.remove(doc)
+
+        # 10-11. 任务这套概念已删（v2.14）：task.* 一律是未知 op
+        r = op("task.create", title="不该存在")
+        check("task.create 已退役", r["ok"] is False and "未知操作" in r["error"])
+        r = op("task.linksystem", id="x", system="y")
+        check("task.linksystem 已退役", r["ok"] is False and "未知操作" in r["error"])
+
+        # 11b. 飞书文档正文 op：空链接要报人话（不打网络也能验）
+        r = op("lark.doc", url="")
+        check("lark.doc 空链接报人话", r["ok"] is False and "缺少文档链接" in r["error"])
+
+        # 12. item.open 无 ref 的友好报错
+        r = op("item.open", id=made_items[0])
+        check("open 无 ref 报人话", r["ok"] is False and "没有可打开" in r["error"])
+
+        # 13. 图片资产上传 + 回读
+        png = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+               b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc\xfc\xcf"
+               b"\xc0\x50\x0f\x00\x04\x85\x01\x80\x84\xa9\x8c!\x00\x00\x00\x00IEND"
+               b"\xaeB`\x82")
+        _, up = http("/api/asset", png, {"Content-Type": "image/png"})
+        check("asset 上传", up["ok"] and up["path"].startswith("assets/"))
+        code, body = http("/" + up["path"], raw=True)
+        check("asset 能回读且字节一致", code == 200 and body == png)
+
+        # 14. 未知 op
+        r = op("nope.zzz")
+        check("未知 op 报人话", r["ok"] is False and "未知操作" in r["error"])
+
+        # 15. lark（可选）
+        if WITH_LARK:
+            r = op("lark.fetch", what="todo")
+            check("lark 待办拉取", r["ok"] and isinstance(r.get("candidates"), list))
+            r = op("lark.fetch", what="msgs", query="")
+            check("消息空关键词报人话", r["ok"] is False and "关键词" in r["error"])
+        else:
+            print("  --  跳过 lark（用 --with-lark 开启）")
+
+    finally:
+        # 清理：删掉本脚本造的一切
+        for fid in made_lenses:
+            op("lens.del", id=fid)
+        alive = {i["id"] for i in state()["items"]}
+        dead = [i for i in made_items if i in alive]
+        if dead:
+            op("item.delete", ids=dead)
+
+    st = state()
+    check("池子回到起点", len(st["items"]) == base_items,
+          f'{len(st["items"])} != {base_items}')
+    check("过滤器回到起点", len(st["lenses"]) == base_sys)
+
+    print()
+    if fail_n:
+        print(f"FAILED: {ok_n} ok, {fail_n} fail")
+        return 1
+    print(f"ALL PASSED: {ok_n} ok, 0 fail")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
