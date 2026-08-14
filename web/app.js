@@ -12,7 +12,12 @@
 let state = null;
 
 const ui = {
-  view: localStorage.getItem('tl.view') || 'flat',   // 侧栏页签: 'flat' | 'tree' | 'dag'
+  // 侧栏页签：'fs' 文件夹（工作区）| 'tree' 标签 | 'dag' 链路图
+  // （'flat' 平铺在 v2.17 被文件夹视图取代，老值自动迁移）
+  view: (v => (v === 'flat' ? 'fs' : v))(localStorage.getItem('tl.view')) || 'fs',
+  // 工作区根目录（绝对路径，归一成反斜杠——fsNorm 在下面，这里只能内联一次）
+  ws: (localStorage.getItem('tl.ws') || '').replace(/[/\\]+/g, '\\').replace(/\\+$/, ''),
+  fsOpen: new Set(JSON.parse(localStorage.getItem('tl.fsopen') || '[]')),  // 展开的目录
   focus: null,          // selected item id -> main area
   gfocus: null,         // 图里被双击聚焦的节点（视觉聚焦：它和邻居居中，其余淡出到四周）
   ftext: '',
@@ -694,6 +699,315 @@ async function editLens(f) {
   await refresh();
 }
 
+// ================================================================ 工作区（文件夹视图）
+// 「打开文件夹」= VSCode 那套：选一个目录当工作区，下面这棵树**实时**照着文件
+// 系统画。服务端只提供一个无状态的 `fs.list`（一次一层），所以：
+//   · 展开是按需的（挂个大仓库不会一次读几万个文件）；
+//   · 「实时」靠前端轮询（2.5s，只在文件夹视图可见时跑）——服务端零后台线程
+//     那条不变量不破。
+const fsCache = new Map();    // 目录路径 -> {entries, at}
+let fsTimer = 0;
+
+// 路径一律**归一成反斜杠**：混着写会让 ui.fsOpen 的 Set 查不中（同一个目录两种
+// 写法算两个 key），展开状态就变成「点了没反应」。
+const fsNorm = p => (p || '').replace(/[/\\]+/g, '\\').replace(/\\+$/, '');
+const fsJoin = (dir, name) => fsNorm(dir) + '\\' + name;
+const fsBase = p => (p || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p;
+
+async function fsList(dir, force) {
+  const hit = fsCache.get(dir);
+  if (hit && !force) return hit.entries;
+  try {
+    const r = await call('fs.list', { path: dir }, { silent: true });
+    const entries = (r.entries || []).sort((a, b) =>
+        (b.dir - a.dir) || a.name.localeCompare(b.name, 'zh'));
+    fsCache.set(dir, { entries, at: Date.now() });
+    return entries;
+  } catch (e) {
+    fsCache.set(dir, { entries: null, at: Date.now(), err: e.message });
+    return null;
+  }
+}
+
+function saveFsOpen() {
+  localStorage.setItem('tl.fsopen', JSON.stringify([...ui.fsOpen]));
+}
+
+async function openWorkspace(path0) {
+  const path = fsNorm(path0);
+  ui.ws = path;
+  localStorage.setItem('tl.ws', path);
+  fsCache.clear();
+  ui.fsOpen = new Set([path]);
+  saveFsOpen();
+  ui.view = 'fs';
+  localStorage.setItem('tl.view', 'fs');
+  await fsList(path, true);
+  renderPool();
+  toast('工作区：' + path);
+}
+
+async function pickWorkspace() {
+  toast('选择文件夹…（对话框可能在别的窗口后面）');
+  try {
+    const r = await call('fs.pick', { start: ui.ws });
+    if (r.path) await openWorkspace(r.path);
+  } catch (e) { /* call() 已 toast */ }
+}
+
+// 文件系统条目 -> 一行
+function fsRow(dir, e, depth) {
+  const full = fsJoin(dir, e.name);
+  const isOpen = ui.fsOpen.has(full);
+  const row = div('prow fsrow ' + (e.dir ? 'kd-dir' : kindOf(guessKind(e.name)).cls) +
+      (ui.focus === 'fs:' + full ? ' focus' : ''));
+  row.dataset.fid = 'fs:' + full;
+  row.dataset.path = full;
+  row.style.paddingLeft = (6 + depth * 13) + 'px';
+  row.title = full + (e.dir ? '' : '\n' + fmtBytes(e.size)) +
+      '\n单击' + (e.dir ? '展开/收起' : '选中（双击用系统方式打开）') + ' · 右键菜单';
+  if (e.dir) {
+    const c = span('fschev', '›');
+    if (isOpen) c.classList.add('open');
+    row.appendChild(c);
+  } else {
+    row.appendChild(ring());
+  }
+  row.appendChild(mq('pname', e.name));
+  row.addEventListener('click', async () => {
+    if (e.dir) {
+      isOpen ? ui.fsOpen.delete(full) : ui.fsOpen.add(full);
+      saveFsOpen();
+      if (!isOpen) await fsList(full);
+      renderPool();
+      return;
+    }
+    showFsFile(full, e);
+  });
+  row.addEventListener('dblclick', () => call('sh.run', { exe: full }).catch(() => {}));
+  row.addEventListener('contextmenu', ev => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    openMenu(ev.clientX, ev.clientY, fsMenu(dir, e, full));
+  });
+  return row;
+}
+
+// 按扩展名猜个 kind，纯粹为了给行首那个圈上色
+function guessKind(name) {
+  const ext = (name.split('.').pop() || '').toLowerCase();
+  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'].includes(ext)) return 'image';
+  if (['md', 'txt', 'log', 'json', 'yaml', 'yml', 'ini', 'cfg'].includes(ext)) return 'text';
+  return 'file';
+}
+
+function fsMenu(dir, e, full) {
+  return [
+    { label: e.dir ? '在资源管理器里打开' : '用系统默认方式打开',
+      fn: () => call('sh.run', { exe: full }).catch(() => {}) },
+    { label: '复制路径', fn: async () => {
+        try { await navigator.clipboard.writeText(full); toast('已复制'); }
+        catch (err) { toast('复制失败', true); }
+      } },
+    '-',
+    { label: '收进池子', fn: async () => {
+        const r = await call('item.add', { label: e.name, ref: full,
+                                           kind: e.dir ? 'file' : guessKind(e.name) === 'image'
+                                                 ? 'file' : 'file' });
+        await refresh();
+        if (r.id) focusItem(r.id);
+        toast('已收进池子（可以打标签了）');
+      } },
+    '-',
+    ...(e.dir ? [{ label: '把这里设为工作区', fn: () => openWorkspace(full) }] : []),
+    { label: '在这儿开终端', fn: () => openTerminal(e.dir ? full : dir) },
+    { label: '在这儿开 Claude Code', fn: () => runClaude(e.dir ? full : dir) },
+  ].filter(Boolean);
+}
+
+// 文件被选中：右边给一张信息卡（本地文件进不了原生预览，那玩意只认 http(s)）
+function showFsFile(full, e) {
+  ui.focus = 'fs:' + full;
+  shellSync(null);
+  showView('viewInfo');
+  const box = $('#insInfo');
+  box.innerHTML = '';
+  box.appendChild(div('doc-title', e.name));
+  box.appendChild(div('doc-sub', full));
+  const rows = div('');
+  rows.appendChild(div('hint', e.dir ? '文件夹' : fmtBytes(e.size)));
+  box.appendChild(rows);
+  const row = div('row');
+  row.appendChild(btn('mini primary', '打开', () => call('sh.run', { exe: full }).catch(() => {})));
+  row.appendChild(btn('mini', '收进池子', async () => {
+    const r = await call('item.add', { label: e.name, ref: full, kind: 'file' });
+    await refresh();
+    if (r.id) focusItem(r.id);
+  }));
+  row.appendChild(btn('mini', '在这儿开终端',
+      () => openTerminal(full.replace(/[\\/][^\\/]*$/, ''))));
+  box.appendChild(row);
+  renderPoolMarks();
+}
+
+// 只更新选中高亮，不重建列表（重建会把展开状态和滚动位置抖一下）
+function renderPoolMarks() {
+  document.querySelectorAll('#poolList .fsrow').forEach(r =>
+      r.classList.toggle('focus', ui.focus === r.dataset.fid));
+}
+
+function renderFs(box) {
+  if (!ui.ws) {
+    const empty = div('fs-empty');
+    empty.appendChild(div('serif', '还没有打开文件夹'));
+    empty.appendChild(div('hint', '菜单 →「打开文件夹…」，或者点下面这个按钮。'));
+    const row = div('row center');
+    row.appendChild(btn('mini primary', '打开文件夹…', pickWorkspace));
+    empty.appendChild(row);
+    box.appendChild(empty);
+    return;
+  }
+  const head = div('fs-root');
+  head.appendChild(mq('fs-rootname', fsBase(ui.ws)));
+  head.appendChild(span('spacer'));
+  head.appendChild(btn('ghost micro', '↻', () => refreshFs(true), '重新读一遍'));
+  head.appendChild(btn('ghost micro', '⋯', ev => {
+    ev.stopPropagation();
+    openMenu(ev.clientX, ev.clientY, wsMenu());
+  }));
+  head.title = ui.ws;
+  box.appendChild(head);
+
+  const q = ui.ftext.trim().toLowerCase();
+  const walk = (dir, depth) => {
+    const hit = fsCache.get(dir);
+    if (!hit) {
+      fsList(dir).then(() => renderPool());
+      box.appendChild(div('hint fsload', '　读取中…'));
+      return;
+    }
+    if (!hit.entries) {
+      box.appendChild(div('hint', '　读不到：' + (hit.err || '未知错误')));
+      return;
+    }
+    hit.entries.forEach(e => {
+      if (q && !e.dir && !e.name.toLowerCase().includes(q)) return;
+      box.appendChild(fsRow(dir, e, depth));
+      if (e.dir && ui.fsOpen.has(fsJoin(dir, e.name))) walk(fsJoin(dir, e.name), depth + 1);
+    });
+  };
+  walk(ui.ws, 0);
+}
+
+// 轮询：只在文件夹视图可见时跑，把展开着的目录重读一遍，内容变了才重画
+async function refreshFs(force) {
+  if (!ui.ws || ui.view !== 'fs') return;
+  const dirs = [...ui.fsOpen].filter(d => d === ui.ws || d.startsWith(ui.ws));
+  let changed = false;
+  for (const d of dirs) {
+    const before = JSON.stringify((fsCache.get(d) || {}).entries || null);
+    await fsList(d, true);
+    if (JSON.stringify((fsCache.get(d) || {}).entries || null) !== before) changed = true;
+  }
+  if (changed || force) renderPool();
+}
+
+function startFsPoll() {
+  clearInterval(fsTimer);
+  fsTimer = setInterval(() => {
+    if (ui.view === 'fs' && ui.ws && !document.hidden) refreshFs(false);
+  }, 2500);
+}
+
+// 工作区菜单（也进顶栏那个 ☰）
+function wsMenu() {
+  return [
+    { label: '打开文件夹…', fn: pickWorkspace },
+    ui.ws ? { label: '在资源管理器里打开', fn: () => call('sh.run', { exe: ui.ws }).catch(() => {}) } : null,
+    ui.ws ? { label: '重新读一遍', fn: () => refreshFs(true) } : null,
+    '-',
+    { label: '在工作区开终端（Ctrl+`）', fn: () => openTerminal() },
+    { label: '在工作区开 Claude Code', fn: () => runClaude() },
+    { label: 'cc-switch（切 Claude 配置）', fn: () => runCcSwitch() },
+    ui.ws ? '-' : null,
+    ui.ws ? { label: '关掉工作区', danger: true, fn: async () => {
+        ui.ws = '';
+        localStorage.removeItem('tl.ws');
+        fsCache.clear();
+        renderPool();
+      } } : null,
+  ].filter(Boolean);
+}
+
+// ---- 起外部程序（终端 / Claude Code / cc-switch）----
+// 一律带上**工作区目录**当 cwd —— 这才是"集成"的实际意义：开出来就在你正在
+// 整理的那个仓库里。每个都有 fallback 链，最后失败时 toast 说清是什么没找到。
+
+// Windows Terminal 没装就退到 PowerShell，再退到 cmd
+async function openTerminal(cwd) {
+  const dir = cwd || ui.ws;
+  if (!dir) {
+    toast('先打开一个文件夹（菜单 →「打开文件夹…」）', true);
+    return;
+  }
+  for (const [exe, args] of [['wt.exe', '-d "' + dir + '"'], ['powershell.exe', ''],
+                             ['cmd.exe', '']]) {
+    try {
+      await call('sh.run', { exe, args, cwd: dir }, { silent: true });
+      return;
+    } catch (e) { /* 下一个 */ }
+  }
+  toast('起不来终端（wt / powershell / cmd 都试过了）', true);
+}
+
+// MSIX（应用商店/桌面版）应用：exe 在 WindowsApps 下，按路径起会被系统拒，
+// 得走 explorer 的 AppsFolder 壳命名空间。
+const runAumid = aumid =>
+    call('sh.run', { exe: 'explorer.exe', args: 'shell:AppsFolder\\' + aumid }, { silent: true });
+
+// Claude Code。**优先 CLI**：有 `claude` 就在工作区的终端里跑，那才是真的"在这个
+// 目录里开"。这台机器上没装 CLI，退到 MSIX 桌面版（它自己管项目目录，带不了 cwd）。
+async function runClaude(cwd) {
+  const dir = cwd || ui.ws;
+  if (dir) {
+    for (const [exe, args] of [['wt.exe', '-d "' + dir + '" cmd /k claude'],
+                               ['powershell.exe', '-NoExit -Command claude']]) {
+      try {
+        await call('sh.run', { exe, args, cwd: dir }, { silent: true });
+        toast('Claude Code 已在工作区打开');
+        return;
+      } catch (e) { /* 下一个 */ }
+    }
+  }
+  try {
+    await runAumid('Claude_pzs8sxrjxfjjc!Claude');
+    toast(dir ? 'Claude Code 桌面版已打开（桌面版自己管项目目录，带不了工作区）'
+              : 'Claude Code 桌面版已打开');
+  } catch (e) {
+    toast('起不来 Claude Code：没找到 `claude` 命令，桌面版也没起来', true);
+  }
+}
+
+// cc-switch：桌面应用。PATH 里没有，所以按已知安装路径 + AUMID 两条都试。
+async function runCcSwitch() {
+  const custom = localStorage.getItem('tl.ccswitch') || '';
+  const tries = [custom, 'cc-switch.exe',
+                 '%LOCALAPPDATA%\Programs\CC Switch\cc-switch.exe'].filter(Boolean);
+  for (const exe of tries) {
+    try {
+      await call('sh.run', { exe, cwd: ui.ws || '' }, { silent: true });
+      toast('cc-switch 已打开');
+      return;
+    } catch (e) { /* 下一个 */ }
+  }
+  try {
+    await runAumid('com.ccswitch.desktop');
+    toast('cc-switch 已打开');
+  } catch (e) {
+    toast('没找到 cc-switch。装好后在设置里填一下它的完整路径也行', true);
+  }
+}
+
 // -------- pool（CCD 会话行样式）
 
 function matchText(n) {
@@ -788,11 +1102,12 @@ function renderPool() {
 
   const box = $('#poolList');
   box.classList.toggle('indent', ui.view === 'flat');   // 平铺条目也是「池子」的展开项，一样缩进
-  $('#poolEmpty').hidden = state.items.length > 0;
+  $('#poolEmpty').hidden = state.items.length > 0 || ui.view === 'fs';
 
   flipList(box, () => {
     box.innerHTML = '';
-    if (ui.view === 'tree') renderTree(box);
+    if (ui.view === 'fs') renderFs(box);
+    else if (ui.view === 'tree') renderTree(box);
     else visibleItems().forEach(n => box.appendChild(itemRow(n, n.id)));
   });
 }
@@ -944,7 +1259,15 @@ function itemRow(n, fid, parentTag) {
   if (fid) row.dataset.fid = fid;
   if (parentTag) row.dataset.from = parentTag;
   row.title = rowTitle(n);
-  wireRowDrag(row, n);
+  if (n.kind === 'tag') {
+    // 标签行（平铺视图里也列标签了）：拖东西上来 = 打上这个标签，而不是调顺序。
+    // 只挂"源"那一半的拖拽，落点交给 wireTagDrop，两套 dragover 会互相抢。
+    wireRowDragSource(row, n);
+    wireTagDrop(row, n);
+    row.title += DRAG_TAG_HINT;
+  } else {
+    wireRowDrag(row, n);
+  }
 
   // 左端：CCD 式空心圈（类型色；过期任务红圈）
   const overdue = n.kind === 'lark-task' && (n.meta || {}).due && n.meta.due < todayStr();
@@ -1141,18 +1464,32 @@ function wireTagDrop(row, t) {
       toast(bad, true);
       return;
     }
+    // **顺序很重要**：拖动是"移动"，先摘掉旧标签再打新的。
+    // 反过来（先打新的）会撞上 v6 的父子互斥规则：拖到上级标签上会被直接拒，
+    // 拖到下级标签上则新标签把旧边顺手删了、随后的 edge.del 抛「边不存在」，
+    // 异常被吞掉连 refresh 都不跑 —— 用户看到的就是"拖了没反应"（v2.16 的 bug）。
+    const moveOut = !copy && from && from !== t.id;
+    try {
+      if (moveOut) await call('edge.del', { child: moving, parent: from }, { silent: true });
+    } catch (e) { /* 那条边可能本来就没了，不影响下一步 */ }
     try {
       const r = await call('tag.apply', { items: [moving], label: t.label });
-      // tag.apply 是批量 op：成环之类的失败装在 errors 里返回 ok，不抛。
-      // 不看这一眼就会在什么都没发生的时候报"已改挂"。
       if (!r.applied && (r.errors || []).length) {
+        // 打不上就把旧标签还回去，别让一次失败的拖动把标签弄丢
+        if (moveOut) {
+          const back = labelOf(from);
+          if (back) await call('tag.apply', { items: [moving], label: back }, { silent: true })
+              .catch(() => {});
+        }
         toast(r.errors[0], true);
+        await refresh();
         return;
       }
-      if (!copy && from && from !== t.id) await call('edge.del', { child: moving, parent: from });
       toast(copy ? `已再挂一份到「${t.label}」` : `已改挂到「${t.label}」`);
       await refresh();
-    } catch (e) { /* call() 已经 toast 过 */ }
+    } catch (e) {
+      await refresh();   /* call() 已经 toast 过；界面也得跟上真实状态 */
+    }
   });
 }
 
@@ -1379,8 +1716,24 @@ function blankMenuEntries() {
 function itemMenu(n) {
   if (n.kind === 'tag') return tagMenuEntries(n);
   const entries = [];
+  // v2.17：右侧那条导航栏删了，它上面的动作挪到这儿（预览是系统窗口，
+  // 预览区域内的右键收不到，所以入口只能在侧栏这一行上）
+  if (larkDocRef(n)) {
+    entries.push({
+      label: ui.docMode === 'web' ? '读正文（飞书 API 取，不用授权）' : '看网页版',
+      fn: () => setDocMode(ui.docMode === 'web' ? 'read' : 'web'),
+    });
+  }
+  if (webPreviewable(n) && ui.focus === n.id)
+    entries.push({ label: '刷新预览', fn: () => reloadPreview() });
+  if (ui.focus === n.id)
+    entries.push({ label: '关掉预览（丢掉页面）', fn: () => {
+        if (shellHost()) shellHost().postMessage({ op: 'preview.drop' });
+        closeInspector();
+      } });
+  if (entries.length) entries.push('-');
   if (n.ref) {
-    entries.push({ label: '打开', fn: () => openItem(n) });
+    entries.push({ label: '打开（系统默认方式）', fn: () => openItem(n) });
     entries.push({
       label: n.kind === 'file' ? '复制路径' : '复制链接', fn: async () => {
         try {
@@ -1646,6 +1999,14 @@ function showView(id) {
 }
 
 // 平铺/标签页签下无选中时的空态（链路图挪进侧栏页签后，主区域不再默认画图）
+// 取消选中（原来是那条栏上的 ✕，现在走右键 / Esc）
+function closeInspector() {
+  ui.focus = null;
+  reflectFocus();
+  reflectGraphSel();
+  renderInspector();
+}
+
 function renderIdle() {
   const f = activeLens();
   $('#idleName').textContent = f ? f.name : '全部';
@@ -1661,14 +2022,12 @@ function webPreviewable(n) {
 
 function renderInspector() {
   const n = ui.focus && state.itemById[ui.focus];
-  const head = $('#insHead');
   // 飞书文档默认走「读正文」：正文自己取自己渲染，不去撞预览里的设备可信墙
   const asDoc = !!larkDocRef(n) && ui.docMode !== 'web';
   // 壳内：不是网页预览条目就把原生预览收起来（否则它会盖住图/大图/信息卡）
   if (!webPreviewable(n) || asDoc) shellSync(null);
 
   if (!n) {
-    head.hidden = true;
     const f = $('#insFrame');
     if (f.src) {
       f.removeAttribute('src');
@@ -1684,24 +2043,6 @@ function renderInspector() {
     }
     return;
   }
-
-  head.hidden = false;
-  // CCD 式一条杠：类型色空心点 + 标题；元信息进 title 提示，动作全在右侧小按钮
-  $('#insDot').className = kindOf(n.kind).cls;
-  const title = $('#insTitle');
-  title.textContent = n.kind === 'text' ? (n.note || n.label).split('\n')[0] : n.label;
-  const tipBits = [kindOf(n.kind).t];
-  if (n.kind === 'url' && n.ref) tipBits.push(urlBrief(n.ref));
-  if (fmtDay(n.created)) tipBits.push('加入于 ' + fmtDay(n.created));
-  if (n.tags.length) tipBits.push('标签 ' + n.tags.map(labelOf).join('、'));
-  title.title = tipBits.join(' · ');
-  $('#insOpen').hidden = !n.ref;
-  $('#webReload').hidden = !webPreviewable(n) || asDoc;
-  const dm = $('#docMode');
-  dm.hidden = !larkDocRef(n);
-  dm.textContent = asDoc ? '看网页' : '读正文';
-  dm.title = asDoc ? '切到网页版（要过飞书的设备可信授权）'
-                   : '切回正文（用你自己的权限从飞书 API 取，不用过授权墙）';
 
   if (!webPreviewable(n)) {
     const f = $('#insFrame');
@@ -3815,7 +4156,9 @@ const KEYMAP = [
   { id: 'sidebar', group: '通用', name: '折叠 / 展开侧栏', def: 'Ctrl+B' },
   { id: 'theme', group: '通用', name: '切换深浅色', def: 'Alt+T' },
   { id: 'help', group: '通用', name: '打开「这是什么」', def: 'F1' },
-  { id: 'viewFlat', group: '视图', name: '切到「平铺」', def: 'Alt+1' },
+  { id: 'viewFlat', group: '视图', name: '切到「文件夹」', def: 'Alt+1' },
+  { id: 'openFolder', group: '通用', name: '打开文件夹…', def: 'Ctrl+Shift+O' },
+  { id: 'terminal', group: '通用', name: '在工作区开终端', def: 'Ctrl+`' },
   { id: 'viewTree', group: '视图', name: '切到「标签」', def: 'Alt+2' },
   { id: 'viewDag', group: '视图', name: '切到「链路图」', def: 'Alt+3' },
   { id: 'lark', group: '视图', name: '打开小飞书面板', def: 'Alt+L' },
@@ -3865,10 +4208,12 @@ const KEY_ACTIONS = {
   navFwd: () => navGo(1),
   newItem: () => openAdd(),
   newLens: () => newLens(),
+  openFolder: () => pickWorkspace(),
+  terminal: () => openTerminal(),
   sidebar: () => $('#btnSide').click(),
   theme: () => toggleTheme(),
   help: () => ($('#help').hidden = false),
-  viewFlat: () => switchView('flat'),
+  viewFlat: () => switchView('fs'),
   viewTree: () => switchView('tree'),
   viewDag: () => switchView('dag'),
   lark: () => $('#actLark').click(),
@@ -5274,24 +5619,29 @@ async function sendLarkMsg() {
 //   ② 搜索改成"放大镜 → 搜索层"（照 CC desktop，不常驻输入框占地方）；
 //   ③ 前进 / 后退走**选中历史**（这个应用里"导航"就是在条目之间跳）。
 
-// 布局一变就重报。rAF 合帧，别一秒钟发几十条。
-let capPending = 0;
-
-function reportCaption() {
-  const host = shellHost();
-  if (!host) return;
-  cancelAnimationFrame(capPending);
-  capPending = requestAnimationFrame(() => {
-    const bar = $('#topbar');
-    if (!bar) return;
-    const s = window.devicePixelRatio || 1;
-    const px = r => ({ x: Math.round(r.left * s), y: Math.round(r.top * s),
-                       w: Math.round(r.width * s), h: Math.round(r.height * s) });
-    const holes = [...bar.querySelectorAll('.nodrag')]
-        .filter(el => el.offsetParent !== null)
-        .map(el => px(el.getBoundingClientRect()));
-    host.postMessage({ op: 'caption', h: Math.round(bar.getBoundingClientRect().height * s),
-                       holes });
+// 顶栏拖动 = **网页主动请求**，不是靠 WM_NCHITTEST。
+// WebView2 的子窗铺满客户区，鼠标消息进的是子窗，父窗压根收不到 NCHITTEST——
+// 所以这里在可拖区按下时让宿主去 ReleaseCapture + WM_NCLBUTTONDOWN(HTCAPTION)，
+// 之后拖动/贴边分屏/Aero Snap 全是系统原生行为。（v2.16 那版判 HTCAPTION 的
+// 代码在"我们自己 SendMessage 去问"时答得对，真鼠标却永远走不到，见坑 AI。）
+function wireWindowDrag() {
+  const bar = $('#topbar');
+  if (!bar) return;
+  bar.addEventListener('mousedown', ev => {
+    const host = shellHost();
+    if (!host || ev.button !== 0) return;
+    if (ev.target.closest('.nodrag')) return;      // 按钮/输入框自己处理
+    // 上边缘那 4px：这条边现在是客户区（只有左右下留给了系统），拉伸也得我们发
+    if (ev.clientY <= 4) {
+      host.postMessage({ op: 'win.resize', edge: 'top' });
+      return;
+    }
+    host.postMessage({ op: 'win.drag' });
+  });
+  bar.addEventListener('dblclick', ev => {
+    const host = shellHost();
+    if (!host || ev.target.closest('.nodrag')) return;
+    host.postMessage({ op: 'win.max' });
   });
 }
 
@@ -5399,7 +5749,7 @@ function wire() {
   $('#btnMenu').addEventListener('click', ev => {
     ev.stopPropagation();
     const r = $('#btnMenu').getBoundingClientRect();
-    openMenu(r.left, r.bottom + 6, sideBottomMenu());
+    openMenu(r.left, r.bottom + 6, [...wsMenu(), '-', ...sideBottomMenu()]);
   });
   $('#btnBack').addEventListener('click', () => navGo(-1));
   $('#btnFwd').addEventListener('click', () => navGo(1));
@@ -5412,8 +5762,8 @@ function wire() {
     $('#winMax').addEventListener('click', () => shellHost().postMessage({ op: 'win.max' }));
     $('#winClose').addEventListener('click', () => shellHost().postMessage({ op: 'win.close' }));
   }
-  new ResizeObserver(reportCaption).observe($('#topbar'));
-  reportCaption();
+  wireWindowDrag();
+  startFsPoll();
   $('#actLark').addEventListener('click', () => {
     ui.mode = 'lark';
     ui.focus = null;
@@ -5571,22 +5921,6 @@ function wire() {
     }));
 
   // inspector
-  $('#insOpen').addEventListener('click', () => {
-    const n = ui.focus && state.itemById[ui.focus];
-    if (n) openItem(n);
-  });
-  $('#insMenu').addEventListener('click', ev => {
-    const n = ui.focus && state.itemById[ui.focus];
-    if (!n) return;
-    const r = ev.target.getBoundingClientRect();
-    openMenu(r.left - 140, r.bottom + 6, itemMenu(n));
-  });
-  $('#insClose').addEventListener('click', () => {
-    ui.focus = null;
-    reflectFocus();
-    reflectGraphSel();
-    renderInspector();
-  });
   $('#insEditText').addEventListener('click', () => {
     const n = ui.focus && state.itemById[ui.focus];
     if (n) openEdit(n);
@@ -5607,17 +5941,13 @@ function wire() {
       toast(`飞书客户端已重启（${r.exe.split('\\').pop()}）：等它起来后再点一次「立即授权」`);
     } catch (e) { /* call() 已 toast */ }
   });
-  // 飞书文档：正文 ⇄ 网页 来回切；正文里的链接/附件统一走 sys.open
-  $('#docMode').addEventListener('click', () => {
-    setDocMode(ui.docMode === 'web' ? 'read' : 'web');
-  });
   $('#docBody').addEventListener('click', ev => {
     const a = ev.target.closest('a[data-url]');
     if (!a) return;
     ev.preventDefault();
     call('sys.open', { url: a.dataset.url }).catch(e => toast(e.message, true));
   });
-  $('#webReload').addEventListener('click', () => {
+  window.reloadPreview = () => {
     const n = ui.focus && state.itemById[ui.focus];
     if (!n) return;
     if (shellHost() && preview.pane && !isApplink(n.ref)) {
@@ -5633,7 +5963,7 @@ function wire() {
     delete probeCache[n.id];
     $('#insFrame').dataset.for = '';
     showWeb(n);
-  });
+  };
   $('#webSplit').addEventListener('click', () => {
     const n = ui.focus && state.itemById[ui.focus];
     if (!n) return;
@@ -5910,10 +6240,7 @@ function wireShell() {
     // 预览里刚把一条深链交给了客户端。飞书的**设备可信授权**走这条路，而且
     // 客户端处理成功时是静默的（不弹窗），所以这里必须自己给出下一步。
     if (d.ev === 'extlink' && d.kind === 'bind_device') pvNotice('bind_device');
-    if (d.ev === 'winstate') {
-      document.body.classList.toggle('winmax', !!d.max);
-      reportCaption();     // 最大化前后客户区原点变了，洞的坐标要重报
-    }
+    if (d.ev === 'winstate') document.body.classList.toggle('winmax', !!d.max);
   });
   // 菜单/对话框的 hidden 一变就同步「掀帘」状态（预览别盖住弹层）
   const mo = new MutationObserver(shellVeilSync);

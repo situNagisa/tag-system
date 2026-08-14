@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <direct.h>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <mutex>
@@ -625,6 +626,115 @@ int main(int argc, char** argv) {
 					if (!started) out.set("error", "客户端拉不起来: " + exe);
 					log_line(::std::format("飞书客户端重启: kill rc={} start={}",
 					                       kill.exit_code, started));
+					rs.body = out.dump();
+					return rs;
+				}
+				if (in.str("op") == "fs.pick") {
+					// 「打开文件夹」（VSCode 那种）。这台机器的 MinGW 没有
+					// shlobj.h，所以借 PowerShell 的 FolderBrowserDialog；
+					// **-STA 必须给**，WinForms 对话框在 MTA 里起不来。
+					auto out = tj::value::obj();
+					auto const start = in.str("start");
+					::std::string ps =
+					    "Add-Type -AssemblyName System.Windows.Forms; "
+					    "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+					    "$d.Description = 'taglens - choose a workspace folder'; "
+					    "$d.ShowNewFolderButton = $true; ";
+					if (!start.empty()) {
+						auto safe = start;
+						for (auto&& c : safe)
+							if (c == '\'' || c == '"') c = '_';
+						ps += "$d.SelectedPath = '" + safe + "'; ";
+					}
+					ps += "if ($d.ShowDialog() -eq 'OK') { [Console]::Out.Write($d.SelectedPath) }";
+					auto const r = app::run_capture(
+					    "powershell -NoProfile -STA -ExecutionPolicy Bypass -Command \"" + ps +
+					        "\"",
+					    180000);
+					auto path = r.out;
+					while (!path.empty() && (path.back() == '\n' || path.back() == '\r' ||
+					                         path.back() == ' '))
+						path.pop_back();
+					out.set("ok", !path.empty()).set("path", path);
+					if (path.empty()) out.set("error", "没有选择文件夹");
+					log_line("fs.pick -> " + (path.empty() ? ::std::string("(取消)") : path));
+					rs.body = out.dump();
+					return rs;
+				}
+				if (in.str("op") == "sh.run") {
+					// 在工作区里起一个外部程序（终端 / claude / cc-switch）。
+					// ShellExecuteW 认 PATH、认 .cmd/.bat，比自己拼 CreateProcess 省事。
+					auto out = tj::value::obj();
+					auto const exe = in.str("exe");
+					auto const args = in.str("args");
+					auto const cwd = in.str("cwd");
+					if (exe.empty()) {
+						out.set("ok", false).set("error", "没给要运行的程序");
+						rs.body = out.dump();
+						return rs;
+					}
+					// %LOCALAPPDATA% 这种要自己展开——ShellExecuteW 不展开环境变量
+					auto const expand = [](::std::string const& v) {
+						auto const w = widen(v);
+						if (w.find(L'%') == w.npos) return w;
+						wchar_t buf[2048] = L"";
+						auto const n = ExpandEnvironmentStringsW(w.c_str(), buf, 2048);
+						return n && n <= 2048 ? ::std::wstring(buf) : w;
+					};
+					auto const wexe = expand(exe);
+					auto const wargs = expand(args);
+					auto const wcwd = expand(cwd);
+					auto const r = ShellExecuteW(nullptr, L"open", wexe.c_str(),
+					                             wargs.empty() ? nullptr : wargs.c_str(),
+					                             wcwd.empty() ? nullptr : wcwd.c_str(),
+					                             SW_SHOWNORMAL);
+					auto const ok = reinterpret_cast<::std::intptr_t>(r) > 32;
+					out.set("ok", ok).set("exe", exe);
+					if (!ok)
+						out.set("error", "起不来: " + exe +
+						                     "（不在 PATH 里？或者这台机器没装）");
+					log_line(::std::format("sh.run {} {} (cwd={}) -> {}", exe, args, cwd, ok));
+					rs.body = out.dump();
+					return rs;
+				}
+				if (in.str("op") == "fs.list") {
+					// 工作区目录列表（锁外：纯文件系统读，不碰 store）。
+					// 一次只读一层——目录树是**按需展开**的，别在这儿递归，
+					// 挂个大仓库会把界面卡死。
+					auto out = tj::value::obj();
+					auto const path = in.str("path");
+					::std::error_code ec;
+					auto const dir = ::std::filesystem::path(
+					    ::std::u8string(path.begin(), path.end()));
+					if (path.empty() || !::std::filesystem::is_directory(dir, ec)) {
+						out.set("ok", false).set("error", "不是一个目录: " + path);
+						rs.body = out.dump();
+						return rs;
+					}
+					auto arr = tj::value::arr();
+					int n = 0;
+					for (auto it = ::std::filesystem::directory_iterator(
+					         dir, ::std::filesystem::directory_options::skip_permission_denied, ec);
+					     !ec && it != ::std::filesystem::directory_iterator(); it.increment(ec)) {
+						auto e = tj::value::obj();
+						auto const u8 = it->path().filename().u8string();
+						auto const name = ::std::string(u8.begin(), u8.end());
+						if (name.empty()) continue;
+						::std::error_code e2;
+						auto const isdir = it->is_directory(e2);
+						e.set("name", name).set("dir", isdir);
+						if (!isdir) {
+							auto const sz = it->file_size(e2);
+							e.set("size", e2 ? 0.0 : static_cast<double>(sz));
+						}
+						auto const wt = ::std::filesystem::last_write_time(it->path(), e2);
+						e.set("mtime", e2 ? 0.0
+						                  : static_cast<double>(wt.time_since_epoch().count()));
+						arr.push(::std::move(e));
+						if (++n > 4000) break;   // 目录里几万个文件时别把界面撑爆
+					}
+					out.set("ok", true).set("path", path).set("entries", ::std::move(arr))
+					    .set("truncated", n > 4000);
 					rs.body = out.dump();
 					return rs;
 				}

@@ -11,10 +11,13 @@
 //   { op:"preview",      url, rect:{x,y,w,h} }   显示并导航（仅 http/https）
 //   { op:"preview.rect", rect:{x,y,w,h} }        只更新矩形（选中项没变、布局变了）
 //   { op:"preview.reload" }                       重载预览当前页
-//   { op:"preview.close" }                        收起并回 about:blank
-//   { op:"caption", h, holes:[{x,y,w,h}] }      自绘标题栏：顶部 h 像素当标题栏
-//                                               （可拖动/双击最大化），holes 里
-//                                               是有控件的地方，那几块照常点
+//   { op:"preview.close" }                        收起但**页面留着**（静音），
+//                                                 切回同一个 url 时零加载
+//   { op:"preview.drop" }                         真的丢掉页面（回 about:blank）
+//   { op:"win.drag" }                           顶栏按下：交给系统拖窗口
+//                                               （WebView2 子窗吃掉了鼠标消息，
+//                                                指望 WM_NCHITTEST 是没用的）
+//   { op:"win.resize", edge:"top" }             上边缘拉伸（那条边被客户区占了）
 //   { op:"win.min" | "win.max" | "win.close" }  窗口按钮
 // host -> web（main 视图 PostWebMessageAsJson）：
 //   { ev:"pvnav", ok:bool, err:int }              预览导航结果（失败时 web 弹 toast）
@@ -40,7 +43,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <shellapi.h>
-#include <windowsx.h>   // GET_X_LPARAM（NCHITTEST 用）
+#include <windowsx.h>   // GET_X_LPARAM
 
 #include <cstdarg>
 #include <cstdio>
@@ -98,6 +101,8 @@ static IID const IID_NewWindow =
     {0xd4c185fe, 0xc81c, 0x4989, {0x97, 0xaf, 0x2d, 0x3f, 0xa7, 0xab, 0x56, 0x51}};
 static IID const IID_PermReq =
     {0x15e1c6a3, 0xc72a, 0x4df3, {0x91, 0xd7, 0xd0, 0x97, 0xfb, 0xec, 0x6b, 0xfd}};
+static IID const IID_WebView2_8 =
+    {0xe9632730, 0x6e1e, 0x43ab, {0xb7, 0xb8, 0x7b, 0x2c, 0x9e, 0x62, 0xe0, 0x94}};
 static IID const IID_Controller2 =
     {0xc979903e, 0xd4ca, 0x4228, {0x92, 0xeb, 0x47, 0xee, 0x3f, 0xa9, 0x6e, 0xab}};
 
@@ -162,8 +167,7 @@ struct App {
 	std::wstring root;
 	std::wstring cfgPath;
 	std::wstring pvtestUrl;    // --pvtest <url>：起来后自动盖一次预览（诊断用）
-	int capH = 0;              // 自绘标题栏高度（物理 px）；0 = 还没上报
-	std::vector<RECT> capHoles;  // 标题栏里"有控件"的矩形，这些地方不当标题栏
+	std::string pvUrl;         // 预览当前**已经加载**的 url（收起后也留着，见 item 4）
 };
 
 static App g;
@@ -325,6 +329,16 @@ static auto rectFrom(tj::value const& v) -> RECT {
 	return {x, y, x + w, y + h};
 }
 
+// 收起预览时把它静音（页面留着，声音不能留着）。ICoreWebView2_8 拿不到就跳过。
+static void pvMute(bool on) {
+	if (!g.pvWv) return;
+	ICoreWebView2_8* w8 = nullptr;
+	if (SUCCEEDED(g.pvWv->QueryInterface(IID_WebView2_8, reinterpret_cast<void**>(&w8))) && w8) {
+		w8->put_IsMuted(on ? TRUE : FALSE);
+		w8->Release();
+	}
+}
+
 static void onWebMessage(ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* a) {
 	LPWSTR wjson = nullptr;
 	if (FAILED(a->get_WebMessageAsJson(&wjson)) || !wjson) return;
@@ -349,7 +363,14 @@ static void onWebMessage(ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArg
 			layout();
 			g.pvCtl->put_IsVisible(TRUE);
 			g.pvCtl->NotifyParentWindowPositionChanged();  // 顺手踢一脚重绘
-			g.pvWv->Navigate(widen(url).c_str());
+			pvMute(false);
+			// **同一个 url 就不再导航**：收起时页面没丢，切回来是零加载（item 4）
+			if (g.pvUrl == url) {
+				logf("msg: preview cache hit");
+			} else {
+				g.pvUrl = url;
+				g.pvWv->Navigate(widen(url).c_str());
+			}
 			dumpZ("preview");
 		} else if (op == "preview.rect") {
 			g.pvRect = rectFrom(v);
@@ -367,24 +388,29 @@ static void onWebMessage(ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArg
 					SetWindowPos(g.pvChild, HWND_TOP, 0, 0, 0, 0,
 					             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 			}
-		} else if (op == "preview.close") {
-			logf("msg: preview.close");
+		} else if (op == "preview.close" || op == "preview.drop") {
+			logf("msg: %s", op.c_str());
 			if (g.pvVisible) {
 				g.pvVisible = false;
 				g.pvCtl->put_IsVisible(FALSE);
 				layout();
 			}
-			if (g.pvWv) g.pvWv->Navigate(L"about:blank");  // 停掉声音/播放
-		} else if (op == "caption") {
-			// web 每次布局后上报：顶栏多高、哪几块上面有控件（那几块不算标题栏）
-			g.capH = static_cast<int>(v.num("h", 0));
-			g.capHoles.clear();
-			for (auto&& r : v.get("holes").items()) {
-				auto const x = static_cast<LONG>(r.num("x", 0));
-				auto const y = static_cast<LONG>(r.num("y", 0));
-				g.capHoles.push_back({x, y, x + static_cast<LONG>(r.num("w", 0)),
-				                      y + static_cast<LONG>(r.num("h", 0))});
+			// close = 只收起（页面留着当缓存，静音）；drop = 真丢掉
+			pvMute(true);
+			if (op == "preview.drop" && g.pvWv) {
+				g.pvUrl.clear();
+				g.pvWv->Navigate(L"about:blank");
 			}
+		} else if (op == "win.drag" || op == "win.resize") {
+			// 交回系统：先松开 WebView 的捕获，再假装用户在非客户区按下了。
+			// 之后的拖动、贴边分屏、Aero Snap 全是原生行为，不用自己算。
+			auto const edge = v.str("edge");
+			WPARAM ht = HTCAPTION;
+			if (op == "win.resize") ht = edge == "top" ? HTTOP : HTCAPTION;
+			POINT pt{};
+			GetCursorPos(&pt);
+			ReleaseCapture();
+			SendMessageW(g.hwnd, WM_NCLBUTTONDOWN, ht, MAKELPARAM(pt.x, pt.y));
 		} else if (op == "win.min") {
 			ShowWindow(g.hwnd, SW_MINIMIZE);
 		} else if (op == "win.max") {
@@ -674,50 +700,18 @@ static void reportMax(HWND h) {
 
 static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
 	switch (m) {
-	// 自绘标题栏第一步：把非客户区整个吃掉（返回 0 = 客户区 == 窗口矩形）。
-	// **最大化时要例外**：不往里缩一个边框厚度的话，内容会被挤到屏幕外面去。
+	// 自绘标题栏：**只吃掉标题栏那一条**，左右下三条边框留给系统 —— 那三条是
+	// 非客户区，系统自己就能拉大小（客户区被 WebView2 子窗铺满，自己判命中是
+	// 白费力气，见 patch 说明）。上边缘因此成了客户区，由网页发 HTTOP 补上。
 	case WM_NCCALCSIZE:
 		if (wp) {
 			auto* const p = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
-			if (IsZoomed(h)) {
-				auto const t = frameThickness(h);
-				p->rgrc[0].left += t;
-				p->rgrc[0].right -= t;
-				p->rgrc[0].bottom -= t;
-				p->rgrc[0].top += t;
-			}
-			return 0;
+			auto const origTop = p->rgrc[0].top;
+			auto const r = DefWindowProcW(h, m, wp, lp);
+			p->rgrc[0].top = origTop + (IsZoomed(h) ? frameThickness(h) : 0);
+			return r;
 		}
 		break;
-	// 第二步：命中测试自己来。外圈 = 改大小，顶栏 = 拖窗口（web 上报的控件
-	// 区域除外，不然那几个按钮永远点不到）。
-	case WM_NCHITTEST: {
-		POINT const pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-		RECT wr;
-		GetWindowRect(h, &wr);
-		auto const t = frameThickness(h);
-		if (!IsZoomed(h)) {
-			bool const left = pt.x < wr.left + t, right = pt.x >= wr.right - t;
-			bool const top = pt.y < wr.top + t, bot = pt.y >= wr.bottom - t;
-			if (top && left) return HTTOPLEFT;
-			if (top && right) return HTTOPRIGHT;
-			if (bot && left) return HTBOTTOMLEFT;
-			if (bot && right) return HTBOTTOMRIGHT;
-			if (left) return HTLEFT;
-			if (right) return HTRIGHT;
-			if (top) return HTTOP;
-			if (bot) return HTBOTTOM;
-		}
-		POINT cp = pt;
-		ScreenToClient(h, &cp);
-		if (g.capH > 0 && cp.y >= 0 && cp.y < g.capH) {
-			for (auto&& r : g.capHoles)
-				if (cp.x >= r.left && cp.x < r.right && cp.y >= r.top && cp.y < r.bottom)
-					return HTCLIENT;   // 这块有按钮
-			return HTCAPTION;          // 空白处 = 拖窗口 / 双击最大化
-		}
-		return HTCLIENT;
-	}
 	case WM_SIZE:
 		layout();
 		reportMax(h);

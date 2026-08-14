@@ -1,6 +1,6 @@
 # taglens 交接文档
 
-> 最后更新：2026-08-11（v2.16）· 工作树基于 `18c79e1`（v2 系列重写**尚未提交**，见 §12）
+> 最后更新：2026-08-14（v2.17）· 工作树基于 `18c79e1`（v2 系列重写**尚未提交**，见 §12）
 > 面向接手人（或未来的自己）：读完这份能独立构建、运行、改代码、排障。
 > 用法见 [README.md](README.md)；本文讲**工程状态、演进决策、代码地图、坑、待办**。
 >
@@ -11,6 +11,21 @@
 ---
 
 ## 0. 一句话状态
+
+**v2.17 完成并验证**（用户一次给了 9 条，做完 7 条、1 条降级实现、1 条待确认）：
+① **修顶栏拖不动**：WebView2 子窗铺满客户区，鼠标消息进不了父窗，`WM_NCHITTEST`
+   那条路根本走不到 —— 改成**网页主动请求**拖动（`ReleaseCapture` +
+   `WM_NCLBUTTONDOWN(HTCAPTION)`），左右下边框还给系统。见坑 AI。
+② **修"拖项到标签上打不上标签"**：v6 的父子互斥让"先 tag.apply 再 edge.del"这个
+   顺序必然出错。拖动是**移动**，所以改成**先摘旧标签再打新的**，失败回滚。
+   顺带：平铺里的标签行以前只能排序，现在也能接东西。
+③ **删掉预览顶部栏**，打开/刷新/读正文⇄看网页/关掉 全进侧栏那一行的右键。
+④ **工作区**：菜单「打开文件夹…」→「文件夹」视图取代「平铺」，实时显示目录树。
+⑤ **缓存标签页**：收起预览不再 `about:blank`，页面留着 + 静音；切回同一个 url
+   是**零加载**（日志里 `preview cache hit`）。
+⑥ **集成终端 / Claude Code / cc-switch**：都在工作区目录里起（见下面的实测形态）。
+⑦ 待确认：**"每个透镜一个独立池子"**这条与 v6 刚落地的「一个全局池子 + 过滤器」
+   直接冲突，而且现有 27 条目该归谁没法猜 —— 没动，等用户回话。
 
 **v2.16 完成并验证**（三条用户反馈）：
 ① **顶栏 = 窗口标题栏**（照 CC desktop 一栏到底）：系统那条 caption 被壳的
@@ -1057,6 +1072,15 @@ hidden，目标那个没人管），排查了两轮才想起来是同一个坑�
 主区域里就没有过"能自己变宽"的内容。另：`#insHead` 那排小按钮在极窄主区下
 放不满，给它 `overflow: hidden`，宁可截掉也别顶穿整页。
 
+**AI. 用自己发的窗口消息当证据 = 验了个假**（v2.17，最贵的一条）：
+v2.16 给自绘标题栏写了 `WM_NCHITTEST`，还专门做了 `.debug2/hittest.ps1` 逐点
+验证——每个点都答对，但**真鼠标一次也走不到那段代码**。因为客户区被 WebView2 的
+子窗（`Chrome_WidgetWin_0`）铺满，鼠标消息直接进子窗，父窗永远收不到 NCHITTEST；
+`SendMessage(WM_NCHITTEST)` 是我们自己发给父窗的，当然答得对。
+**判定窗口消息的路由，必须用真输入或真交互来验**（或者至少确认那条消息真的会
+到达你写的那个窗口过程）。带子窗的宿主要拖动，标准做法是让网页主动发
+`ReleaseCapture + WM_NCLBUTTONDOWN(HTCAPTION)`，不要跟命中测试较劲。
+
 **AG. 从这个 shell 用 `curl -d` 发中文 = 数据被写成 GBK**（v2.15 踩到，
 差点当成产品 bug）：git-bash 里 `curl -X POST -d '{"label":"任务"}'` 的命令行会被
 按控制台代码页转一遍，服务端收到的是 GBK 字节。后果很隐蔽：`ensure_tag("任务")`
@@ -1100,6 +1124,14 @@ hidden，目标那个没人管），排查了两轮才想起来是同一个坑�
 ## 11. 待办 / 已知限制
 
 - [ ] **未提交**（见 §12）。
+- [ ] **终端是"起外部窗口"，不是嵌进来**（v2.17）：菜单里的终端 / Claude Code /
+      cc-switch 都是 `sh.run` 起一个独立窗口（带工作区 cwd）。真嵌一个终端面板
+      要 ConPTY（`CreatePseudoConsole` + 管道 + 一个读写端点）配 xterm.js 渲染，
+      xterm.js 还得先 vendored 进 `web/`。用户要的"集成"可能是这个，待确认。
+- [ ] **「每个透镜一个独立池子」没做**（v2.17 用户第 6 条）：与 v6 刚落地的
+      「一个全局池子 + 过滤器」直接冲突（`snapshot.items` 是全局的，`lens` 只有
+      成员引用）。要做就是给 item 加 lens 归属 + 又一次迁移，而且现有 27 条目
+      归谁没法猜——等用户明确。
 - [ ] **「批量导入…」入口其实还在**：v2.8 说「批量导入按钮退役」，指的是
       飞书面板右上角那个入口没了；但**新条目对话框里的 `#addToImport`
       仍然打开 `#imp` 手动导入对话框**，且这是 **飞书待办/日程 的唯一入口**
@@ -1703,6 +1735,54 @@ force-directed lineage graph as sidebar navigation, feishu-style tag menu
     （`.debug2/z4_scroll.png` 里同时能看到三层菜单）。
   - 滚动：池子列表滚 200px 后 seg 仍在原位（top=230 不变）、宽度不变（313px）；
     塞 8 个过滤器后透镜列表自己出滚动条（封顶 167px），seg 照样在它下面。
+
+- **v2.16→v2.17 九连（做完 7 条）**（2026-08-14 用户清单）：
+  - **① 顶栏拖不动**（坑 AI）：v2.16 那套 `WM_NCHITTEST` 判 HTCAPTION 是**死代码**。
+    `.debug2/hittest.ps1` 当时"验过"，但那是我们自己 `SendMessage` 去问的——
+    真鼠标落在 **WebView2 的子窗**上，父窗压根收不到 NCHITTEST。改成网页那边
+    `mousedown` 时发 `{op:"win.drag"}`，宿主 `ReleaseCapture()` +
+    `SendMessageW(WM_NCLBUTTONDOWN, HTCAPTION, …)`，之后拖动/贴边分屏/Aero Snap
+    全是系统原生行为。`WM_NCCALCSIZE` 也从"吃掉整个非客户区"改成**只吃标题栏**
+    （左右下边框留给系统，那三条边系统自己能拉）；上边缘因此成了客户区，网页在
+    顶部 4px 内发 `HTTOP` 补上。**教训：验窗口消息路由，别用自己发的消息当证据。**
+  - **② 拖项到标签打不上**（v6 后遗症）：原顺序是"先 tag.apply(新) 再 edge.del(旧)"。
+    v6 的父子互斥让这个顺序必错——拖到**下级**标签时新标签会顺手删掉旧边，随后的
+    `edge.del` 抛「边不存在」，异常被 catch 吞掉**连 refresh 都不跑**；拖到**上级**
+    标签时 tag.apply 直接被拒。改成**先摘旧的再打新的**（拖动语义是"移动"不是
+    "再加一个"），失败时把旧标签还回去。顺带给平铺里的标签行挂上 `wireTagDrop`。
+  - **③ 删预览顶部栏**：`#insHead` 整条删掉。动作挪进 `itemMenu`（读正文⇄看网页 /
+    刷新预览 / 关掉预览）。**为什么入口只能在侧栏**：原生预览是系统窗口、压在 DOM
+    之上，预览区域里的右键网页收不到。
+  - **④ 工作区 + 文件夹视图**：服务端只加**无状态**的 `fs.list`（一次一层）；工作区
+    路径存前端 localStorage，"实时"靠 2.5s 轮询（只在文件夹视图可见时跑）——
+    服务端零后台线程那条不变量不破。`fs.pick` 用 PowerShell 的
+    `FolderBrowserDialog`（**-STA 必须给**）——这台机器的 MinGW include 是精简版，
+    **没有 shlobj.h / IFileOpenDialog**，原生对话框编不出来。
+    路径**一律 fsNorm 成反斜杠**：混着 `/` 和 `\` 写会让 `ui.fsOpen` 那个 Set 查不中，
+    表现是"点展开没反应"（我自己踩了一次）。
+  - **⑤ 缓存标签页**：`preview.close` 不再 `Navigate(about:blank)`，改成
+    `put_IsVisible(FALSE)` + **`put_IsMuted(TRUE)`**（QI 到 `ICoreWebView2_8`，
+    老 runtime 拿不到就只是不静音）。`preview` 收到同一个 url 时直接显示，
+    日志打 `preview cache hit`。真要丢页面走新的 `preview.drop`（右键那条用）。
+  - **⑥ 集成三件套**（先探明这台机器的实际安装形态再写，别照"应该有"写）：
+    · Windows Terminal：`wt.exe` 在 PATH（WindowsApps 垫片），`-d <工作区>` 起；
+    · **Claude Code 这台机器上没有 CLI**，装的是 MSIX 桌面版
+      `Claude_pzs8sxrjxfjjc!Claude`。MSIX 的 exe 在 WindowsApps 下**按路径起会被拒**，
+      正解是 `explorer shell:AppsFolder\<AUMID>`。代码里 CLI 优先、桌面版兜底
+      （桌面版自己管项目目录，带不了 cwd）；
+    · cc-switch：桌面版装在 `%LOCALAPPDATA%\Programs\CC Switch\cc-switch.exe`，
+      不在 PATH，另有 AUMID `com.ccswitch.desktop`；两条都试。
+    `sh.run` 会 `ExpandEnvironmentStringsW`——ShellExecuteW 自己不展开 `%VAR%`。
+  - **注**：⑥ 是**起外部窗口**，不是把终端嵌进 taglens。真嵌要 ConPTY + xterm.js
+    （得先把 xterm.js vendored 进来），是另一件事，见 §11 待办。
+
+- v2.17 验证：单测 **ALL TESTS PASSED**；e2e **ALL PASSED: 57 ok**（新增 `fs.list`
+  坏路径/能读、`sh.run` 空名/起不来四条）。真机（壳）：
+  - 文件夹视图读到 32 行，展开 `src/` 后 43 行、含 `main.cpp`；
+  - 预览缓存：同一篇飞书文档收起再打开，日志 `msg: preview cache hit`（零加载）；
+  - 三件套实测 `ok:true`：wt 在工作区开、cc-switch 起来了、Claude 桌面版起来了
+    （测完顺手把开出来的窗口关了）；
+  - `#insHead` 已不存在，飞书文档铺满整个右侧（`.debug2/aa1_nohead.png`）。
 
 ## 14. 接手指南（接手的第一个小时）
 

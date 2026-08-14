@@ -242,6 +242,16 @@ def main():
         r = op("lark.doc", url="")
         check("lark.doc 空链接报人话", r["ok"] is False and "缺少文档链接" in r["error"])
 
+        # 11c. 工作区 / 外部程序（v2.17）：坏输入要报人话，别静默
+        r = op("fs.list", path="C:/definitely/not/a/dir")
+        check("fs.list 坏路径报人话", r["ok"] is False and "不是一个目录" in r["error"])
+        r = op("fs.list", path=".")
+        check("fs.list 能读当前目录", r["ok"] and any(e["name"] == "web" for e in r["entries"]))
+        r = op("sh.run", exe="")
+        check("sh.run 空程序名报人话", r["ok"] is False and "没给要运行" in r["error"])
+        r = op("sh.run", exe="definitely-not-a-program-xyz.exe")
+        check("sh.run 起不来报人话", r["ok"] is False and "起不来" in r["error"])
+
         # 12. item.open 无 ref 的友好报错
         r = op("item.open", id=made_items[0])
         check("open 无 ref 报人话", r["ok"] is False and "没有可打开" in r["error"])

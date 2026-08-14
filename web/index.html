@@ -82,7 +82,7 @@
         <!-- CCD 式整行三段单选：平铺 / 标签 / 链路图（池子字样退役） -->
         <div class="side-head static seghead">
           <div class="seg segfull" id="viewSeg">
-            <button data-view="flat" type="button" title="按时间平铺">平铺</button>
+            <button data-view="fs" type="button" title="工作区的文件系统（菜单 →「打开文件夹…」）">文件夹</button>
             <button data-view="tree" type="button" title="按当前透镜的标签逐级分组；一个条目打了几个标签就出现在几处">标签</button>
             <button data-view="dag" type="button" title="把标签关系画成图当导航用：单击条目点在右边打开，双击任意点聚焦它和相连的">链路图</button>
           </div>
@@ -132,17 +132,9 @@
 
   <!-- 主区域：随选中对象切换 -->
   <section id="content">
-    <!-- CCD 式紧凑导航栏：一条 34px，点 + 标题 + 右侧小动作 -->
-    <div id="insHead" hidden>
-      <span id="insDot"></span>
-      <div id="insTitle"></div>
-      <span class="spacer"></span>
-      <button id="docMode" class="ghost micro" type="button" title="在「读正文」和「开网页」之间切换" hidden></button>
-      <button id="webReload" class="ghost micro" type="button" title="重新加载预览" hidden>刷新</button>
-      <button id="insOpen" class="ghost micro" type="button" title="用系统默认方式打开" hidden>打开</button>
-      <button id="insMenu" class="ghost micro" type="button" title="更多操作">⋯</button>
-      <button id="insClose" class="ghost micro" type="button" title="取消选中">✕</button>
-    </div>
+    <!-- v2.17：顶部那条导航栏删了（用户要求）。打开 / 刷新 / 读正文⇄看网页 /
+         关掉 全在**侧栏那一行的右键菜单**里，另有快捷键兜底。原生预览是系统
+         窗口、压在 DOM 上，所以预览区域内的右键我们收不到，入口只能在侧栏。 -->
 
     <div class="ins-view" id="viewImage" hidden>
       <div class="ins-scroll"><img id="insImg" alt=""></div>
